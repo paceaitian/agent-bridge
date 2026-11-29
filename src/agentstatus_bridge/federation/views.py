@@ -16,7 +16,9 @@ from ..transports.codex_rpc import STEER_PATHS, STEER_REJECTED_CODES
 from ..native_names import UUID_SHAPE, remote_display
 from ..model import (
     ASK_OPTION,
+    AUTO_RETRY_REASONS,
     EXPECT_OPTION,
+    PRE_SEND_STAGES,
     Attempt,
     Consumption,
     Delivery,
@@ -313,8 +315,9 @@ def derive_work(role: str, reports: Iterable[tuple[int, Mapping[str, Any], str |
 def steer_detail(detail: Mapping[str, object]) -> dict[str, str]:
     """投递明细里可以跨设备同步的部分（§97.3）：只留 steerPath 与 steerRejected 两键，值不在闭集内就不放。
 
-    执行端写证据与两端读证据共用这一投影：版本号、pid、filetime、登录细节与队列诊断键一律不出本机；
-    旧权威端会把收到的证据原样存下，所以闭集必须由写方守住，读方再过滤一遍。
+    执行端写证据与两端读证据经 synced_detail 共用这一投影（§105.10 另加投递诊断四键）：版本号、pid、filetime、
+    登录细节与队列诊断键一律不出本机；旧权威端会把收到的证据原样存下，所以闭集必须由写方守住，读方再过滤一遍。
+    §105.10 之前的版本只用本函数读，新增的诊断键在旧版上不显示。
     """
     shown: dict[str, str] = {}
     path, rejected = detail.get("steerPath"), detail.get("steerRejected")
@@ -323,3 +326,31 @@ def steer_detail(detail: Mapping[str, object]) -> dict[str, str]:
     if isinstance(rejected, str) and rejected in STEER_REJECTED_CODES:
         shown["steerRejected"] = rejected
     return shown
+
+
+def diagnostic_detail(detail: Mapping[str, object]) -> dict[str, object]:
+    """投递诊断里可以跨设备回传的部分（§105.10）：是否自动重试过、首次原因与首次/最终的发送前阶段。
+
+    - `autoRetried` 只认布尔 true；`firstReason`（AUTO_RETRY_REASONS）与 `firstPreSendStage` 只在它为 true 时才放；
+    - `preSendStage`（最终就是发送前失败的那一步）与 `firstPreSendStage` 同一闭集 PRE_SEND_STAGES；
+    - 异常类别、起因、winerror 与其他键一律不放。值不在闭集或类型不对就丢掉该键。
+    写方（B 回传证据）与读方（两端显示）共用；旧 A 只投影 steer 两键，原样存下的这些键在旧版上不显示。
+    """
+    shown: dict[str, object] = {}
+    if detail.get("autoRetried") is True:
+        shown["autoRetried"] = True
+        first = detail.get("firstReason")
+        if isinstance(first, str) and first in AUTO_RETRY_REASONS:
+            shown["firstReason"] = first
+        stage = detail.get("firstPreSendStage")
+        if isinstance(stage, str) and stage in PRE_SEND_STAGES:
+            shown["firstPreSendStage"] = stage
+    final = detail.get("preSendStage")
+    if isinstance(final, str) and final in PRE_SEND_STAGES:
+        shown["preSendStage"] = final
+    return shown
+
+
+def synced_detail(detail: Mapping[str, object]) -> dict[str, object]:
+    """随投递证据跨设备同步的全部明细：steer 两键（§97.3）加投递诊断四键（§105.10），都按闭集过滤。"""
+    return {**steer_detail(detail), **diagnostic_detail(detail)}

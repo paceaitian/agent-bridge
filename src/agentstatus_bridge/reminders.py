@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from .ids import short
 from .labels import DELIVERY_LABELS, capacity_close_text, follows_ref, next_step, reason_text
 from .model import (
+    ADOPTED_AT_OPTION,
     DEFINITELY_UNDELIVERED,
     FOR_SEQ_OPTION,
     HANDED_OVER,
@@ -34,8 +35,10 @@ from .model import (
     TaskView,
     Work,
     Phase,
+    adopted_by,
     auto_retry_first,
     describe,
+    effective_target,
     expect_seconds,
     origin_is_receiver,
     work_attempts,
@@ -139,7 +142,14 @@ def side_notice(attempt: Attempt) -> bool:
 
 
 def nudge_token(attempt: Attempt) -> str:
-    """催执行方的令牌（§104.9 一）：锚在工作尝试上，每次尝试只催一次。"""
+    """催执行方的令牌（§104.9 一）：锚在工作尝试上，每次尝试只催一次。
+
+    被接手过（§105.3）的尝试按执行方这一代另起令牌（带接手时刻）：接手时作废原来那条排队中的催促，它和发给原执行方的
+    那条都不占接手方的名额，接手方沉默时还能再催一次（§105.11 F7）。仍以尝试 id 开头、以 `:nudge` 结尾。
+    """
+    adopted_at = attempt.options.get(ADOPTED_AT_OPTION) if adopted_by(attempt) is not None else None
+    if isinstance(adopted_at, int | float) and not isinstance(adopted_at, bool):
+        return f"{attempt.id}:adopted-{float(adopted_at):.6f}{_NUDGE_TOKEN}"
     return f"{attempt.id}{_NUDGE_TOKEN}"
 
 
@@ -179,6 +189,10 @@ def silence_anchor(attempts: list[Attempt], work: Attempt) -> float | None:
     # 取 max(建立, 交出)：联邦里 delivery_at 是投递设备（B）的钟，B 的钟偏慢时只用它会把锚点提前
     marks.extend(max(item.created_at, item.delivery_at) if item.delivery_at is not None else item.created_at
                  for item in attempts if item.note_for_seq == work.seq and item.delivery in HANDED_OVER)
+    # 接手执行方（§105.3）：接手方从接手那一刻才开始干活，沉默从这里重新计时
+    adopted_at = work.options.get(ADOPTED_AT_OPTION) if adopted_by(work) is not None else None
+    if isinstance(adopted_at, int | float) and not isinstance(adopted_at, bool):
+        marks.append(float(adopted_at))
     return max(marks)
 
 
@@ -427,7 +441,7 @@ def reminder_body(task: Task, attempts: list[Attempt], view: TaskView, *, comman
     # 接收方标识走 NameView：本机已核实主名，否则完整 ID（§91.4.2）；跨设备调用方不传 names，即完整 ID
     # 联邦调用方对远端接收方传 receiver（带设备的人读文本）：显示引用丢了设备，不能只交给本机 formatter（§91.4.2）
     if receiver is None:
-        receiver = names.local_wire(anchor.target) if anchor is not None else "对方"
+        receiver = names.local_wire(effective_target(anchor)) if anchor is not None else "对方"
     if (immediate or note is not None) and anchor is not None:
         return "\n".join(_undelivered_lines(task, attempts, anchor, receiver=receiver, command=command,
                                              note=note is not None, ref=ref))

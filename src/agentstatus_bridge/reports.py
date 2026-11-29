@@ -37,6 +37,9 @@ from .model import (
     Task,
     Verdict,
     Work,
+    adopted_by,
+    effective_target,
+    origin_sender,
     work_attempts,
 )
 from .labels import next_step, review_capacity_hint
@@ -216,7 +219,7 @@ def _fit_body(lines: list[str], tail: str) -> str:
 
 def review_request_body(implement: Attempt, result: dict[str, object], names: NameBook = NO_NAMES) -> str:
     """复核请求：固定结果在前，原始任务要求在后；执行方标识走 NameView（本机已核实主名，否则完整 ID）。"""
-    lines = [f"请复核 {names.local_wire(implement.target)} 完成的这项工作。", "", "【结果】"]
+    lines = [f"请复核 {names.local_wire(effective_target(implement))} 完成的这项工作。", "", "【结果】"]
     lines.extend(_describe_result(result) or ["（对方未附说明）"])
     lines.extend(["", "【原始任务要求】"])
     return _fit_body(lines, implement.body.rstrip())
@@ -231,11 +234,11 @@ def notice_body(
     ask：执行方提问（§104.9 五），首行「对方在等你回答（任务仍在进行）：<问题>」，问题不再作为「结论」重复。
     """
     if ask:
-        lines = ask_lines(str(result.get("note") or ""), names.local_wire(attempt.target))
+        lines = ask_lines(str(result.get("note") or ""), names.local_wire(effective_target(attempt)))
         lines.extend(_describe_result({**result, "note": ""}))
     else:
         title = f"「{task.title}」" if task.title else ""
-        lines = [f"你发起的任务{title}{REPORT_LABELS[kind]}（{names.local_wire(attempt.target)}）。"]
+        lines = [f"你发起的任务{title}{REPORT_LABELS[kind]}（{names.local_wire(effective_target(attempt))}）。"]
         lines.extend(_describe_result(result))
     if next_text:
         lines.append(f"下一步：{next_text}")
@@ -280,10 +283,24 @@ def _still_receiving(target: EndpointRef, pid: int, proc_root: Path, home: Path 
     return thread in rollouts or thread in locks
 
 
+def _expected_receiver(attempt: Attempt) -> tuple[EndpointRef, object, object]:
+    """汇报方须是的会话与进程代际：(有效接收方, 期望 pid, 期望 start)。
+
+    被接手过（DESIGN §105.3）就是接手会话自己记下的那一代：原会话的投递证据（deliveredPid/deliveredStart）属于
+    原会话，不能用来核接手方；没被接手时照旧优先取投递证据，没有再取选定目标。
+    """
+    adopter = adopted_by(attempt)
+    if adopter is not None:
+        return adopter, adopter.pid, adopter.start_ticks
+    detail = attempt.delivery_detail
+    return (attempt.target, detail.get("deliveredPid", attempt.target.pid),
+            detail.get("deliveredStart", attempt.target.start_ticks))
+
+
 def _attribute(
     attempt: Attempt, report: ReportInput, caller: Caller, proc_root: Path, *, codex_home: Path | None = None
 ) -> str:
-    """核验汇报来源，返回 agent 或 manual。"""
+    """核验汇报来源，返回 agent 或 manual；接收方按有效目标认（被接手过就是接手方，§105.3）。"""
     if caller.rejection == "subagent":
         # Codex 子代理不能代替根会话汇报：与根会话自己的汇报撞 result_already_submitted（DESIGN §45.48 R3）
         raise ReportError("reporter_is_subagent")
@@ -291,11 +308,10 @@ def _attribute(
         if caller.rejection is not None or (caller.endpoint is None and not caller.is_user_shell):
             raise ReportError('caller_unattributed')
         if caller.endpoint is not None:
-            if not caller.endpoint.ref.same_session(attempt.target):
+            receiver, expected_pid, expected_start = _expected_receiver(attempt)
+            if not caller.endpoint.ref.same_session(receiver):
                 raise ReportError('reporter_mismatch')
-            if attempt.target.provider is Provider.CLAUDE:
-                expected_pid = attempt.delivery_detail.get('deliveredPid', attempt.target.pid)
-                expected_start = attempt.delivery_detail.get('deliveredStart', attempt.target.start_ticks)
+            if receiver.provider is Provider.CLAUDE:
                 ref = caller.endpoint.ref
                 if (ref.pid, ref.start_ticks) != (expected_pid, expected_start):
                     if type(expected_pid) is not int or not isinstance(expected_start, str):
@@ -314,11 +330,9 @@ def _attribute(
         raise ReportError("reporter_unattributed")
     if caller.endpoint is not None:
         ref = caller.endpoint.ref
-        if not ref.same_session(attempt.target):
+        receiver, expected_pid, expected_start = _expected_receiver(attempt)
+        if not ref.same_session(receiver):
             raise ReportError("reporter_mismatch")
-        detail = attempt.delivery_detail
-        expected_pid = detail.get("deliveredPid", attempt.target.pid)
-        expected_start = detail.get("deliveredStart", attempt.target.start_ticks)
         if (
             isinstance(expected_pid, int)
             and isinstance(expected_start, str)
@@ -330,7 +344,7 @@ def _attribute(
                 and (caller.agent_process.pid, caller.agent_process.start_ticks) == (expected_pid, expected_start)
             )
             and procfs.is_same_generation(expected_pid, expected_start, proc_root)
-            and _still_receiving(attempt.target, expected_pid, proc_root, codex_home)
+            and _still_receiving(receiver, expected_pid, proc_root, codex_home)
         ):
             # 实际收到消息的进程仍在，另一个同会话进程不能替它汇报
             raise ReportError("reporter_generation_mismatch")
@@ -456,8 +470,9 @@ def apply_report(
                     body=review_request_body(attempt, result, names),
                     refs=files,
                     now=now,
-                    sender=first.sender,
-                    sender_class=first.sender_class,
+                    # 自动复核代表当前发起方发出（接手过发起方就是接手方，§105.11 F6）
+                    sender=origin_sender(current_task, first)[0],
+                    sender_class=origin_sender(current_task, first)[1],
                     # 登记工作流时对共享 thread 的放行同样适用于复核目标
                     options={"allowShared": first.allow_shared or current_task.options.get("allowShared") is True},
                 ))
@@ -473,7 +488,8 @@ def apply_report(
             and current_task.origin is not None
             and current_task.notify_origin
             and can_notify(current_task.origin)
-            and not current_task.origin.same_session(attempt.target)
+            # 接收方按有效目标（§105.3）：发起方自己接手了执行方时不给自己发回执
+            and not current_task.origin.same_session(effective_target(attempt))
         ):
             # 发起方最容易忘的是收尾：按本次写入后的阶段写明下一步（验收/返工/关闭），事务内读得到刚写入的状态
             written_task = store.get_task(task.id) or current_task

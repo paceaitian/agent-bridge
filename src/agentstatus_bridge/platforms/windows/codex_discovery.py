@@ -207,7 +207,8 @@ class Discovery:
                         name_source=row.native_name, name_view=self.name_views[row.thread],
                         workdir=None if row.name_is_workdir else row.workdir,  # 名字就是目录名时快照不再带目录
                         runtime=row.runtime,
-                        runtime_source='none' if row.runtime is Runtime.UNKNOWN else 'codex_thread_status')
+                        runtime_source='none' if row.runtime is Runtime.UNKNOWN else 'codex_thread_status',
+                        generation_source='daemon')  # pid/FILETIME 是 daemon 的，同 daemon 的会话共用（§105.11 F4）
 
     def document(self) -> dict[str, object]:
         views = self.name_views

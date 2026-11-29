@@ -11,7 +11,7 @@ from dataclasses import dataclass
 import datetime
 import re
 
-from .model import UNRESOLVED_NATIVE_ID, Attempt, EndpointRef, Role, Task
+from .model import UNRESOLVED_NATIVE_ID, Attempt, EndpointRef, Role, Task, adopted_by
 
 # `ab tasks` 最多显示的任务条数：筛选后取最新的这么多条，再按创建时间升序显示
 TASK_LIST_LIMIT = 200
@@ -87,11 +87,14 @@ class TaskFilter:
     origin: SessionMatch | None = None
     since: float | None = None
     grep: str | None = None  # 已 casefold 的字面子串
+    # --orphaned（§105.3）：只要发起会话或可接手的当前执行方会话已不在的任务。要看发现，不在 accepts 里判，
+    # 由调用方按本轮发现另筛（adopt.orphaned）；这里只记下有没有给
+    orphaned: bool = False
 
     @property
     def active(self) -> bool:
         """是否给了任何筛选条件。"""
-        return any(item is not None for item in (self.mine, self.to, self.origin, self.since, self.grep))
+        return self.orphaned or any(item is not None for item in (self.mine, self.to, self.origin, self.since, self.grep))
 
     def accepts(self, *, origin: Party | None, reviewer: Party | None, targets: Iterable[Party],
                 updated_at: float, title: str, body: str | None) -> bool:
@@ -117,13 +120,17 @@ def party(ref: EndpointRef | None) -> Party | None:
 
 
 def accepts_local(wanted: TaskFilter, task: Task, attempts: list[Attempt]) -> bool:
-    """本机任务是否符合筛选：正文取 seq 1 那条尝试，最近活动取 `tasks.updated_at`（秒）。"""
+    """本机任务是否符合筛选：正文取 seq 1 那条尝试，最近活动取 `tasks.updated_at`（秒）。
+
+    目标含接手过工作尝试的会话（§105.3）：接手方 `--mine` 能查到，原目标照样匹配（改派过的同理）。"""
     first = next((item for item in attempts if item.seq == 1), None)
+    workers = [item for item in attempts if item.role is not Role.NOTICE]
+    adopters = [found for item in workers if (found := adopted_by(item)) is not None]
     return wanted.accepts(
         origin=party(task.origin),
         reviewer=party(task.reviewer),
-        targets=[(item.target.provider.value, item.target.native_id) for item in attempts
-                 if item.role is not Role.NOTICE],
+        targets=[(item.target.provider.value, item.target.native_id) for item in workers]
+        + [(item.provider.value, item.native_id) for item in adopters],
         updated_at=task.updated_at,
         title=task.title,
         body=first.body if first is not None else None,

@@ -425,7 +425,7 @@ class WithdrawalLedgerTests(LedgerCase):
         code, output, refresh = self.run_cli(args, delete=delete)
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(output)["operation"]["state"], "deleted")
-        self.assertEqual(refresh.call_args.kwargs, {"revive": False})
+        self.assertEqual(refresh.call_args.kwargs, {"revive": False, "readonly": False})  # withdraw 不是只读命令（§105.11 F11）
         self.assertEqual(self.run_cli(args, delete=delete)[0], 0)
         self.assertEqual(calls, [1])
         self.assertEqual(self.store.get_task(self.task.id).control, "paused")

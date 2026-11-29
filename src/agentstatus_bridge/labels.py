@@ -11,7 +11,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from .model import (
+    AUTO_RETRY_DELAY_SECONDS,
     AUTO_RETRY_OPTION,
+    AUTO_RETRY_REASONS,
+    HANDED_OVER,
     Attempt,
     Consumption,
     Delivery,
@@ -350,6 +353,42 @@ REASON_TEXTS: dict[str, str] = {
     # 正文输入统一（DESIGN §104.4）：report 说明超长不再静默截断，与 --note-file 互斥
     "note_too_large": "说明过长（上限 4000 字），长内容请写成文件用 --file 交附件",
     "note_and_file_conflict": "--note 与 --note-file 只能二选一",
+    # 会话接管 ab adopt（DESIGN §105.3）
+    "adopt_requires_session": "{command} adopt 只给认得出的 agent 会话用：接手后回执与汇报都按本会话认；用户在终端本来就能直接验收、关闭",
+    "adopt_role_ambiguous": "发起方与执行方都可接手：用 --as origin 或 --as executor 指定接哪一个",
+    # 静态文案不带可照抄的动作命令（§105.11 第二轮）：命令只由接收已核实状态的生成函数给出
+    "adopt_nothing": "没有可接手的角色：本会话已是发起方或当前执行方，或任务没有可接的发起方、进行中的交接"
+                     "（复核方不接手；跨设备任务只能在发起设备上接发起方）",
+    "adopt_original_present": "原会话仍在线（或本轮发现不全、按在线处理）：确要接手请用 --as 指定角色并加 --force"
+                              "（会记一条事件）；也可以先去原会话处理",
+    "adopt_requires_inbox": "本会话没有收件通道（例如只读 provider），不能接执行方：补充、催促与结束回执都送不到；"
+                            "要换执行方请发起方从 {command} peers 选能收件的会话改派",
+    "adopt_remote_executor_unsupported": "跨设备任务的执行方本轮不能接手：请发起方在发起设备上用 {command} status 查看现状后决定是否改派",
+}
+# adopt_nothing 的具体说明（DESIGN §105.3）：哪个角色、哪一条不满足；闭集码由 adopt.why_not 给出
+ADOPT_ROLE_LABELS = {"origin": "发起方", "executor": "执行方"}
+ADOPT_WHY_TEXTS = {
+    "no_origin": "任务由用户在终端发起，没有可接的发起方会话",
+    "origin_is_me": "本会话已是发起方",
+    "origin_elsewhere": "跨设备任务的发起方只能在发起设备上接手",
+    "no_work": "任务还没有交接尝试",
+    # 复核三态（§105.11 第二轮 R2）：已送达未交结论、已要求修改、其他；改派命令由 review_reroute_action 另给
+    "review_open": "当前工作尝试是复核，复核方 {reviewer} 尚未交结论，复核方不接手",
+    "review_changes": "当前工作尝试是复核，复核方 {reviewer} 已要求修改：发起方下一次 retry 是把返工交给实现方，retry 不能更换复核方",
+    "not_handoff": "当前工作尝试是复核（{state}），复核方不接手；要不要改派请发起方 {command} status 查看现状后决定",
+    "not_delivered": "当前尝试还没送到对方（{state}），没有执行方可接",
+    "work_closed": "当前工作尝试已不在进行中（{state}），没有可接的活",
+    "executor_is_me": "本会话已是当前执行方",
+}
+# 发送前阶段的中文标签（§105.10 跨设备显示；键集与 model.PRE_SEND_STAGES 一致，tests 有一致性断言）
+PRE_SEND_STAGE_LABELS = {
+    "connect": "连接 daemon",
+    "handshake": "握手",
+    "initialize": "初始化连接",
+    "loaded": "查已加载会话",
+    "sql": "读状态库",
+    "read": "读会话状态",
+    "boundary": "登记发送边界",
 }
 # origin_reminded 事件 detail 带 immediate=true 时（确定未送达立即告知，DESIGN §103.2）用这个标签；不新增事件取值
 ORIGIN_NOTIFIED_UNDELIVERED_LABEL = "投递未成功，已告知发起方"
@@ -377,6 +416,19 @@ def reminded_label(detail: object) -> str | None:
     if detail.get("immediate") is True:  # pyright: ignore[reportUnknownMemberType]
         return ORIGIN_NOTIFIED_UNDELIVERED_LABEL
     return None
+ADOPTED_EVENTS = frozenset({"origin_adopted", "executor_adopted"})
+
+
+def adopted_note(kind: str, detail: object) -> str | None:
+    """接手事件（§105.3）的时间线附注：原会话仍在线、按 --force 强接时写明，否则为空串；不是接手事件为 None。
+
+    本机与跨设备时间线共用；detail 里的完整 ID 只进 --json，不进文字行。"""
+    if kind not in ADOPTED_EVENTS:
+        return None
+    forced = isinstance(detail, dict) and detail.get("forced") is True  # pyright: ignore[reportUnknownMemberType]
+    return "原会话仍在线，按 --force 强接" if forced else ""
+
+
 EVENT_LABELS: dict[str, str] = {
     "created": "创建任务",
     "sending": "发送中",
@@ -408,10 +460,14 @@ EVENT_LABELS: dict[str, str] = {
     "review_skipped_capacity": "容量已满，未排复核请求",
     # §104.9 一：执行方停下 5 分钟仍未汇报时排的催促（只在本机）
     "nudge_created": "排队催促执行方汇报",
+    # §105.3：会话接管；联邦权威端的 origin_adopted 也用这一份（fed_event_text 先查联邦表再查本表）
+    "origin_adopted": "新会话接手发起方",
+    "executor_adopted": "新会话接手执行方",
+    # Windows 本机账本与联邦库都会写（dispatch._windows_boundary、federation.delivery），所以放在本表（§105.6）
+    "native_send_boundary": "外调走到发送边界",
 }
 # 联邦库专有的事件（§104.9 七，跨设备时间线）：每台设备显示本设备 fed_events 的记录；这些 kind 本机账本不写
 FEDERATION_EVENT_LABELS: dict[str, str] = {
-    "native_send_boundary": "外调走到发送边界",
     "cancel_requested": "请求取消未发送的消息",
     "mirror_archived": "本机已归档这项镜像",
     "handoff_received": "收到交接",
@@ -472,6 +528,127 @@ def notification_capacity_hint(code: str, *, reporter: bool = False) -> str:
     capacity = 'attempts' if code == 'capacity_attempts' else 'pending'
     audience = 'report' if reporter else 'status'
     return reason_text(f'notification_{capacity}_{audience}')
+
+
+# 改派复核时 --to 的占位（§105.11 第二轮）：新复核会话由发起方选，这里不能替它填（复核阶段来 adopt 的也可能是
+# 实现方的新会话）；带引号的中文占位照抄执行只会报找不到目标，不像 <…> 在 shell 里是重定向
+NEW_REVIEWER_PLACEHOLDER = "新的复核会话"
+
+
+def review_reroute_action(cmd: str, ref: str, *, federated: bool = False) -> str:
+    """复核已送达、尚未交结论时给发起方的改派写法：status 缺席提示与接手拒绝说明共用（§105.11 第二轮 R2）。
+
+    只在这一态给：retry 对已送达的复核要 --force，新尝试仍是复核；复核已要求修改时 retry 是交实现方返工，不在此列。
+    ref 是命令里的任务引用（本机短号；跨设备是 authority.command_ref 的「完整 ID --origin-device 设备」）。
+    """
+    where = (f"{cmd} peers --all-devices 里能收件那一行的 target=（本机行写在 --to 后，跨设备行是整段 --device … --to …）"
+             if federated else f"{cmd} peers 里能收件的会话")
+    return (f"发起方确认重复复核的风险后可 {cmd} retry {ref} --force --to \"{NEW_REVIEWER_PLACEHOLDER}\" 改派"
+            f"（占位换成 {where}；原复核方可能仍在复核）")
+
+
+def _adopt_why(code: str, attempt: Attempt | None, cmd: str, *, ref: str | None = None,
+               reviewer: str | None = None, federated: bool = False) -> str:
+    """adopt.why_not 闭集码的说明；投递未到与工作已结束两条补上该尝试此刻的投递/工作状态，复核写明复核方。
+
+    复核已送达、未交结论（review_open）且给了 ref 时，接着给改派写法（review_reroute_action）；其余不给命令。
+    """
+    state = ""
+    if attempt is not None:
+        state = DELIVERY_LABELS[attempt.delivery] if code == "not_delivered" else WORK_LABELS[attempt.work]
+    text = (ADOPT_WHY_TEXTS[code].replace(PLACEHOLDER, cmd).replace("{state}", state)
+            .replace("{reviewer}", reviewer or "（未知）"))
+    if code == "review_open" and ref is not None:
+        text += "；" + review_reroute_action(cmd, ref, federated=federated)
+    return text
+
+
+def adopt_nothing_text(reasons: list[tuple[str, str, Attempt | None]], *, command: str | None = None,
+                       ref: str | None = None, reviewer: str | None = None, federated: bool = False) -> str:
+    """adopt_nothing 的具体说明：reasons 是 (角色, adopt.why_not 的闭集码, 相关工作尝试)。
+
+    写了 --as 时只有一个角色：「没有可接手的执行方：……」；没写时两个角色各说一句，免得调用方再去 status 里找是哪一种。
+    ref、reviewer、federated 见 _adopt_why。
+    """
+    cmd = command or command_name()
+
+    def why(code: str, attempt: Attempt | None) -> str:
+        return _adopt_why(code, attempt, cmd, ref=ref, reviewer=reviewer, federated=federated)
+    if len(reasons) == 1:
+        role, code, attempt = reasons[0]
+        return f"没有可接手的{ADOPT_ROLE_LABELS[role]}：{why(code, attempt)}"
+    return "没有可接手的角色：" + "；".join(f"{ADOPT_ROLE_LABELS[role]}——{why(code, attempt)}"
+                                            for role, code, attempt in reasons)
+
+
+# adopt_original_present 里原会话的在线状态（§105.11 F3）：确实在线与「发现不全、按在线处理」分开说
+ADOPT_PRESENT_STATES = {
+    "live": "仍在线",
+    "unsure": "本轮发现不全、无法确认已退出（按在线处理）",
+    "remote": "在别的设备上、本机无法确认已退出（按在线处理）",
+}
+
+
+# 原会话在线、但本会话照样强接不了的角色（§105.11 第二轮）：这时不给强接命令，只说原因
+ADOPT_BLOCKED_TEXTS = {
+    "no_inbox": "本会话没有收件通道，不能接执行方",
+    "remote_executor": "跨设备任务的执行方本轮不能接手",
+}
+
+
+def adopt_present_text(items: list[tuple[str, str, str]], *, ref: str,
+                       blocked: Mapping[str, str] | None = None,
+                       unavailable: tuple[str, str, Attempt | None] | None = None,
+                       command: str | None = None, reviewer: str | None = None, federated: bool = False) -> str:
+    """adopt_original_present 的具体说明（§105.11 F3、第二轮）：哪个角色、哪个原会话、确实在线还是无法确认。
+
+    items 是 (角色, 原会话显示名, ADOPT_PRESENT_STATES 的键)。每个本会话确实能强接的角色给一条完整命令
+    `adopt <ref> --as <角色> --force`（照抄不会接成另一个角色，Opus 审计 P2-1）；blocked 里的角色（角色 → ADOPT_BLOCKED_TEXTS
+    的键：本会话没有收件通道、跨设备执行方）照做也会被拒，只说原因不给命令。unavailable 是没写 --as 时另一角色不可接的原因
+    （角色, why_not 码, 尝试），例如「当前尝试是复核，复核方不接手」；ref、reviewer、federated 见 _adopt_why。
+    """
+    cmd = command or command_name()
+    stopped = dict(blocked or {})
+    parts = [f"{ADOPT_ROLE_LABELS[role]}的原会话 {name} {ADOPT_PRESENT_STATES[state]}" for role, name, state in items]
+    actions = [f"确要接手{ADOPT_ROLE_LABELS[role]}请执行 {cmd} adopt {ref} --as {role} --force"
+               for role, _name, _state in items if role not in stopped]
+    notes = [ADOPT_BLOCKED_TEXTS[stopped[role]] for role, _name, _state in items if role in stopped]
+    if actions:
+        text = "；".join(parts) + "：" + "；".join(actions) + "（会记一条事件）；也可以先去原会话处理"
+    else:
+        text = "；".join(parts) + "：可以先去原会话处理"
+    if notes:
+        text += "（" + "；".join(notes) + "）"
+    if unavailable is not None:
+        role, code, attempt = unavailable
+        why = _adopt_why(code, attempt, cmd, ref=ref, reviewer=reviewer, federated=federated)
+        text += f"（{ADOPT_ROLE_LABELS[role]}不可接：{why}）"
+    return text
+
+
+def delivery_diagnostic_text(detail: Mapping[str, object], *, delivery: str) -> list[str]:
+    """跨设备尝试行括号里补的投递诊断（§105.10）：自动重试过一次、最终在发送前哪一步失败。
+
+    detail 应已经过 federation/views.diagnostic_detail；这里仍只认登记过的值，缺哪一项就少说哪一项，不出空括号。
+    「成功」只在同一行的最终投递状态属于已交付（written/queued/delivered）时才写。
+    """
+    parts: list[str] = []
+    if detail.get("autoRetried") is True:
+        why: list[str] = []
+        stage = detail.get("firstPreSendStage")
+        if isinstance(stage, str) and stage in PRE_SEND_STAGE_LABELS:
+            why.append(f"阶段 {PRE_SEND_STAGE_LABELS[stage]}")
+        first = detail.get("firstReason")
+        if isinstance(first, str) and first in AUTO_RETRY_REASONS:
+            why.append(reason_text(first))
+        arrived = delivery in {item.value for item in HANDED_OVER}
+        cause = f"（{'，'.join(why)}）" if why else ""
+        delay = f"{AUTO_RETRY_DELAY_SECONDS:g}"
+        parts.append(f"首次未送达{cause}，{delay} 秒后自动重试" + ("成功" if arrived else "了一次"))
+    final = detail.get("preSendStage")
+    if isinstance(final, str) and final in PRE_SEND_STAGE_LABELS:
+        parts.append(f"发送前停在「{PRE_SEND_STAGE_LABELS[final]}」")
+    return parts
 
 
 def reason_text(code: str | None, *, command: str | None = None) -> str:

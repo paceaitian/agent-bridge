@@ -92,6 +92,72 @@ class FederatedTimelineTests(fed_base.FedCliCase):
         # lastSyncAt 维持毫秒
         self.assertIsInstance(document["lastSyncAt"], int)
 
+    # §105.10：B 自动重试过一次的投递，A 的 status 看得到（--json 的 deliveryDetail 与 evidence，文字的尝试行）
+    RETRIED = {"autoRetried": True, "firstReason": "codex_deadline_before_send", "firstPreSendStage": "loaded"}
+
+    def retried_task(self) -> str:
+        from agentstatus_bridge.federation.delivery import FederationDispatcher
+        from agentstatus_bridge.federation.relay import RelayPaths
+        from agentstatus_bridge.model import Provider
+        from agentstatus_bridge.transports import DeliveryOutcome
+        from bridge_support import RecordingTransport
+        task_id = self.send()
+        self.assertGreaterEqual(self.pump("vm", "win"), 1)
+        outcomes = [DeliveryOutcome(Delivery.FAILED, "codex_deadline_before_send",
+                                    detail={"preSendStage": "loaded", "preSendError": "_Timeout",
+                                            "preSendCause": "TimeoutError", "preSendWinerror": 258}),
+                    DeliveryOutcome(Delivery.QUEUED, "codex_queued", provider_ref="item-1")]
+        transport = RecordingTransport(Provider.CODEX, lambda _e, _t, _c: outcomes.pop(0))
+        clock = [now_ms()]
+        with self.store("win") as store:
+            dispatcher = FederationDispatcher(store, self.ident("win"), RelayPaths(self.states["win"]),
+                                              discover=lambda: [fed_base.WORKER], transports={Provider.CODEX: transport},
+                                              reply_address=None, command="ab", clock=lambda: clock[0])
+            dispatcher.run_once()
+            clock[0] += 60_000
+            dispatcher.run_once()
+        self.assertEqual(len(transport.calls), 2)
+        self.assertGreaterEqual(self.pump("win", "vm"), 1)
+        return task_id
+
+    def test_auto_retry_diagnostics_reach_the_authority_status(self) -> None:
+        task_id = self.retried_task()
+        document = json.loads(self.status("vm", task_id, "--json"))
+        row = document["attempts"][0]
+        self.assertEqual((row["delivery"], row["deliveryDetail"]), ("queued", self.RETRIED))
+        [evidence] = row["evidence"]
+        self.assertEqual(evidence, {"no": 1, "state": "queued", "reason": "codex_queued", "at": evidence["at"],
+                                    **self.RETRIED})
+        text = self.status("vm", task_id)
+        self.assertIn(f"首次未送达（阶段 查已加载会话，{reason_text('codex_deadline_before_send')}），60 秒后自动重试成功",
+                      text)
+        # 执行设备自己的 status 读本机证据，同样显示
+        self.assertIn("60 秒后自动重试成功", self.status("win", task_id))
+
+    def test_authority_filters_out_of_set_diagnostics_again(self) -> None:
+        from agentstatus_bridge.federation import authority
+        task_id = self.delivered_task()
+        self.pump("win", "vm")
+        with self.store("vm") as store:
+            task = store.get_task(DEV_A, task_id)
+            assert task is not None
+            [attempt] = store.attempts(DEV_A, task_id)
+            # 异常或未来的写方：闭集外取值、类型错误与多余键（旧 A 会原样存下，读方必须再过滤）
+            authority.apply_evidence(store, task, attempt.msg_id, attempt.evidence_no + 1,
+                                     {**{key: attempt.delivery[key] for key in ("state", "reason", "at")},
+                                      "detail": {"autoRetried": True, "firstReason": "evil_reason",
+                                                 "firstPreSendStage": "disk", "preSendStage": 7,
+                                                 "preSendError": "Boom", "preSendWinerror": 5, "extra": "x"}},
+                                     delivery_device=self.ids["win"], now=now_ms())
+        row = json.loads(self.status("vm", task_id, "--json"))["attempts"][0]
+        self.assertEqual(row["deliveryDetail"], {"autoRetried": True})
+        self.assertEqual({key: value for key, value in row["evidence"][-1].items()
+                          if key not in ("no", "state", "reason", "at")}, {"autoRetried": True})
+        text = self.status("vm", task_id)
+        self.assertIn("首次未送达，60 秒后自动重试", text)
+        for leaked in ("evil_reason", "disk", "Boom", "发送前停在"):
+            self.assertNotIn(leaked, text)
+
     def test_every_federation_only_kind_has_a_label(self) -> None:
         def text(event_kind: str, **detail: object) -> str:
             label, extra = fed_commands.fed_event_text({"attemptSeq": 1, "at": 1.0, "kind": event_kind,

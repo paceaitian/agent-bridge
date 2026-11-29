@@ -401,8 +401,9 @@ class DeliveryTests(unittest.TestCase):
                          ('connect', 'WinFailure', 2))
 
     def test_pre_send_failures_record_stage_class_and_winerror_locally(self):
-        # DESIGN §103.1 第 0 步结论：写前 FAILED 在本机 detail 记 preSendStage/异常类别/winerror，不进跨设备投影
-        from agentstatus_bridge.federation.views import steer_detail
+        # DESIGN §103.1 第 0 步结论：写前 FAILED 在本机 detail 记 preSendStage/异常类别/winerror；跨设备投影只带阶段本身
+        # （§105.10），异常类别、起因与 winerror 不出本机
+        from agentstatus_bridge.federation.views import steer_detail, synced_detail
         from agentstatus_bridge.platforms.windows.api import WinFailure
         from agentstatus_bridge.platforms.windows.io import WinIO
         from agentstatus_bridge.transports import codex_native as CN
@@ -443,6 +444,7 @@ class DeliveryTests(unittest.TestCase):
                 self.assertEqual((result.delivery, result.reason), (Delivery.FAILED, reason))
                 self.assertEqual({k: v for k, v in result.detail.items() if k.startswith('preSend')}, expected)
                 self.assertEqual(steer_detail(result.detail), {})
+                self.assertEqual(synced_detail(result.detail), {'preSendStage': name})
                 self.assertEqual(self.adds(), [])
         self.rebuild()
         with self.scope():

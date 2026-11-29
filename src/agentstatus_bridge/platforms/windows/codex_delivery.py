@@ -11,6 +11,7 @@ from contextlib import ExitStack
 import time
 from collections.abc import Callable
 
+from ...model import PRE_SEND_STAGES as _PRE_SEND_STAGES
 from ...model import Delivery, Endpoint, Provider
 from ...transports import DeliveryContext, DeliveryOutcome
 from ...transports.codex_native import BoundedConnection, NativeFailure, native_id, project_thread
@@ -40,8 +41,9 @@ from .codex_sql import read_classes
 from .local_transport import WindowsPlatform
 
 TOTAL_SECONDS = 600.0
-# 写前失败的诊断阶段（DESIGN §103.1 第 0 步结论）：只进本机 detail 的 preSendStage，不上线、内容无关
-PRE_SEND_STAGES = frozenset({'connect', 'handshake', 'initialize', 'loaded', 'sql', 'read', 'boundary'})
+# 写前失败的诊断阶段闭集（DESIGN §103.1 第 0 步结论）：定义在 model，此处同名导出；本机 detail 记 preSendStage，
+# 跨设备只回传阶段本身（§105.10）
+PRE_SEND_STAGES = _PRE_SEND_STAGES
 # 补充消息两步只读各自的截止时间（仍受总预算约束）；turns/list 每次重放整份 rollout，给得宽一些
 READ_STEP_SECONDS = 15.0
 TURNS_STEP_SECONDS = 30.0
@@ -51,7 +53,8 @@ def pre_send_diagnostic(stage: str, error: BaseException) -> dict[str, object]:
     """写前失败的本机诊断：阶段（闭集）、异常类别名、直接起因的类别名与 winerror 数值；不含消息文本与路径。
 
     winerror 取异常本身或直接起因上的整数属性（`_Timeout` 由底层 TimeoutError 链出时看起因），用来分辨真截止与
-    其他系统错误；这些键只留在投递设备本机（跨设备只同步 steer 闭集，见 federation/views.steer_detail）。
+    其他系统错误。跨设备只回传阶段本身（§105.10，federation/views.synced_detail）；异常类别、起因与 winerror
+    只留在投递设备本机。
     """
     detail: dict[str, object] = {'preSendStage': stage if stage in PRE_SEND_STAGES else 'connect',
                                  'preSendError': type(error).__name__}

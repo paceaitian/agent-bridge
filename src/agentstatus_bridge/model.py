@@ -105,6 +105,13 @@ RECEIPT_KINDS = frozenset({"result", "approve", "changes", "blocked", "failed", 
 ASK_OPTION = "ask"
 # 沉默提醒令牌的标记（§104.9 一）：`<attempt id>:silent:<锚点>`，记在 REMINDER_OPTION
 SILENT_TOKEN_MARK = ":silent:"
+# 接手执行方（DESIGN §105.3）：当前工作尝试 options.adoptedBy=接手会话的 EndpointRef 字典、adoptedAt=接手时刻（秒）。
+# 只在本机 options，不改尝试的 target（投递历史与证据仍是原目标），不上线
+ADOPTED_BY_OPTION = "adoptedBy"
+ADOPTED_AT_OPTION = "adoptedAt"
+# 任务 options：接手发起方时记下新发起方的权限类别（§105.11 F6）。键存在即「接手过发起方」：之后新建的工作尝试
+# 以当前发起方与这个类别发出，历史尝试保持原样。联邦任务记在 state 的同名键里（只在权威端，不上线）
+ORIGIN_CLASS_OPTION = "originClass"
 # 延迟投递的上限（§104.1 B：1 分钟到 24 小时）；到期时刻离现在超过它（本机时钟回拨）按已到期处理
 MAX_DEFER_SECONDS = 24 * 3600.0
 # 沉默判定的 T（§104.1 A、§104.9 一）：任务 options.expect（秒，`ab send --expect`），缺省 30 分钟，范围 5 分钟到 24 小时
@@ -154,8 +161,12 @@ AUTO_RETRY_DELAY_SECONDS = 60.0
 # "detail": 首次的写前诊断}，存在即「已自动重试过一次」（begin_send 会整个覆盖 delivery_detail，所以不放 detail）
 AUTO_RETRY_OPTION = "autoRetry"
 # 随标记保存、最终结果里以 first 前缀带出的首次写前诊断键（Windows Codex，DESIGN §103.1）：首投超时、重试成功时
-# 最终只剩这里能说明首次卡在哪一步
+# 最终只剩这里能说明首次卡在哪一步。其中只有阶段（preSendStage/firstPreSendStage）与 autoRetried、firstReason
+# 随投递证据跨设备回传（§105.10，闭集见 federation/views.diagnostic_detail）；异常类别、起因与 winerror 只留在本机
 PRE_SEND_KEYS = ("preSendStage", "preSendError", "preSendCause", "preSendWinerror")
+# 写前失败的诊断阶段闭集（DESIGN §103.1 第 0 步结论；Windows Codex 投递写入）：放在 model 里，让联邦投影
+# （§105.10）不必导入 Windows 平台模块也能按同一闭集过滤
+PRE_SEND_STAGES = frozenset({"connect", "handshake", "initialize", "loaded", "sql", "read", "boundary"})
 
 
 def pre_send_subset(detail: dict[str, Any]) -> dict[str, Any]:
@@ -463,6 +474,10 @@ class Endpoint:
     workdir: str | None = field(default=None, compare=False)
     # Claude 名字的来源闭集码（§99.3）：found_custom/found_ai 或退回注册名的原因；只作诊断计数，不进目录行与账本
     name_origin: str | None = field(default=None, compare=False)
+    # ref 里 (pid, start) 指的是哪个进程（§105.11 F4）：process 是会话自己的界面进程；daemon 是托管它的 Codex daemon
+    # （Windows Codex 的端点与调用方、Linux 调用方走 daemon 兜底时）。同一 daemon 下的会话共用这组值，所以 daemon
+    # 来源不能拿来判「同一进程换了会话」。仅运行期，不进 EndpointRef、不落账本，不参与相等比较
+    generation_source: str = field(default="process", compare=False)
 
     @property
     def blocking_issues(self) -> tuple[str, ...]:
@@ -656,9 +671,38 @@ def on_task_device(task: Task, attempt: Attempt) -> bool:
     return task.device is None or attempt.target_device is None or attempt.target_device == task.device
 
 
+def adopted_by(attempt: Attempt) -> EndpointRef | None:
+    """接手这次工作尝试的会话（DESIGN §105.3）：只有工作尝试上记过、形状完整的 adoptedBy 才算，其余为 None。"""
+    if attempt.role is Role.NOTICE:
+        return None
+    return EndpointRef.from_dict(attempt.options.get(ADOPTED_BY_OPTION))
+
+
+def effective_target(attempt: Attempt) -> EndpointRef:
+    """这次尝试此刻的有效接收方（DESIGN §105.3）：被接手过就是接手方，否则是原目标。
+
+    汇报归属、补充、催促、结束回执与「对方」的显示都认它；投递历史、原生队列撤回与消费证据仍用原 target。
+    """
+    return adopted_by(attempt) or attempt.target
+
+
+def origin_sender(task: Task, first: Attempt) -> tuple[EndpointRef | None, str | None]:
+    """新建的工作尝试（返工、重发、自动排的复核）以谁的名义发出（§105.11 F6）。
+
+    接手过发起方就用当前发起方与接手时记下的权限类别；否则沿用首条交接的发件身份（与接手前的行为一致）。
+    """
+    if ORIGIN_CLASS_OPTION in task.options and task.origin is not None:
+        recorded = task.options.get(ORIGIN_CLASS_OPTION)
+        return task.origin, recorded if isinstance(recorded, str) else None
+    return first.sender, first.sender_class
+
+
 def origin_is_receiver(task: Task, attempt: Attempt) -> bool:
-    """发起方是不是这次尝试的接收方：同一会话，且接收方就在发起方所在的设备上（§104.13 第 4 条）。"""
-    return task.origin is not None and on_task_device(task, attempt) and task.origin.same_session(attempt.target)
+    """发起方是不是这次尝试的接收方：同一会话，且接收方就在发起方所在的设备上（§104.13 第 4 条）。
+
+    接收方按有效目标算（§105）：发起方自己接手了执行方时，它就是接收方。"""
+    return (task.origin is not None and on_task_device(task, attempt)
+            and task.origin.same_session(effective_target(attempt)))
 
 
 def work_attempts(attempts: list[Attempt]) -> list[Attempt]:

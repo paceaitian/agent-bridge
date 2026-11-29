@@ -17,6 +17,7 @@ from .model import (
     EndpointRef,
     Role,
     Task,
+    adopted_by,
 )
 from .naming import command_name
 from .store import Store, StoreError
@@ -48,8 +49,12 @@ class ClosureOutcome:
 def delivered_endpoint(attempt: Attempt) -> EndpointRef:
     """对方实际收到消息的端点：有投递证据时 PID/start/pane/tmux server 整组取自投递记录，否则整组用选定目标。
 
-    与摘要 `summary.binding` 同一口径，不把两边的字段混在一起。
+    与摘要 `summary.binding` 同一口径，不把两边的字段混在一起。被接手过（DESIGN §105.3）时整组取接手会话：
+    投递证据属于原会话，不能把它的 PID 拼到接手方的会话 ID 上。
     """
+    adopter = adopted_by(attempt)
+    if adopter is not None:
+        return adopter
     target = attempt.target
     detail = attempt.delivery_detail
     pid = detail.get("deliveredPid")

@@ -1,4 +1,5 @@
-"""催执行方（DESIGN §104.9 一）：本机工作尝试的接收方停下却没汇报时，worker 给它发一条催促，每次尝试最多一次。
+"""催执行方（DESIGN §104.9 一）：本机工作尝试的接收方停下却没汇报时，worker 给它发一条催促，同一执行方任内最多一次
+（被接手后按接手方重新计，§105.11 F7）。
 
 判据直接复用 hints.stopped_without_report，宽限 300 秒：
 - 轮次结束晚于 max(投递, 最近一次 ack/progress)，所以也覆盖「ack 过、做完忘了交 result」；
@@ -18,7 +19,7 @@ from . import summary
 from .endpoints import DiscoverySources, discover
 from .hints import PaneState
 from .ids import short
-from .model import HANDED_OVER, Attempt, Consumption, Delivery, Endpoint, Provider, Role, Runtime, Task, Work
+from .model import HANDED_OVER, Attempt, Consumption, Delivery, Endpoint, Provider, Role, Runtime, Task, Work, adopted_by
 from .naming import command_name
 from .observer_dbus import ObserverView
 from .platforms.factory import get_platform
@@ -100,7 +101,8 @@ def worth_watching(work: Attempt, live: Endpoint, pane: PaneState, *, anchor: fl
     """
     if live.runtime is not Runtime.IDLE or pane.runtime is not Runtime.IDLE:
         return True
-    if (work.target.provider is Provider.CODEX and work.delivery is Delivery.QUEUED
+    # 队列项属于原会话：被接手过的尝试不按它驻留（§105.3，与 hints.stopped_without_report 同口径）
+    if (adopted_by(work) is None and work.target.provider is Provider.CODEX and work.delivery is Delivery.QUEUED
             and work.consumption is not Consumption.LEFT_QUEUE
             and work.delivery_at is not None and now - work.delivery_at < queue_window):
         return True
@@ -146,5 +148,5 @@ def nudge_body(task: Task, work: Attempt, *, command: str | None = None) -> str:
                  f'- 做完：{base} --result --note "一句话结论"']
     lines.extend([f'- 卡住：{base} --blocked --note "原因"',
                   f'- 还在做：{base} --progress --note "进展"',
-                  "（这条由协作桥在你停下 5 分钟仍未汇报时发出，每次尝试只发一次。）"])
+                  "（这条由协作桥在你停下 5 分钟仍未汇报时发出，同一执行方任内最多一次，换人后重新计。）"])
     return "\n".join(lines)

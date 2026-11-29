@@ -43,6 +43,7 @@ from .model import (
     auto_retry_final_detail,
     auto_retry_pending,
     defer_pending,
+    effective_target,
     note_may_steer,
     pre_send_subset,
 )
@@ -408,7 +409,7 @@ class Dispatcher:
             if not reminder.due(now) or reminder.token in self._reminder_retry_at:
                 continue
             # 沉默提醒写「对方：空闲/忙/未发现/未知」：排队前（事务外）现取一次发现，只用于显示（§104.9 一）
-            state = self._target_state_label(reminder.view.current.target) \
+            state = self._target_state_label(effective_target(reminder.view.current)) \
                 if reminder.kind == "silent" and reminder.view.current is not None else "未知"
             try:
                 if self._queue_reminder(task_id, reminder.token, now, state=state):
@@ -436,7 +437,8 @@ class Dispatcher:
         watching = False
         queued = 0
         for candidate in candidates:
-            live, _problem = select_generation(candidate.work.target, endpoints)
+            # 被接手过的尝试看接手方（§105.3）：催的是此刻在干活的会话
+            live, _problem = select_generation(effective_target(candidate.work), endpoints)
             pane = target_pane_state(view, live) if live is not None and live.ref.pane else None
             if live is None or pane is None or not pane.fresh:
                 continue
@@ -474,7 +476,7 @@ class Dispatcher:
             notice = self.store.add_attempt(
                 task_id,
                 role=Role.NOTICE,
-                target=work.target,
+                target=effective_target(work),
                 body=nudge_body(task, work, command=self.command),
                 refs=[],
                 now=now,
@@ -545,8 +547,10 @@ class Dispatcher:
                 task = self.store.get_task(attempt.task_id)
                 if task is None or self._reminder_outdated(task, attempt, now):
                     return False
+            # 本轮按快照里的目标选了端点：期间被改投（§105 接手）就不领取，下一轮按新目标重新发现（§105.11 F1）
             return self.store.begin_send(
-                attempt.id, now=now, pid=pid, start_ticks=start_ticks, provider_ref=provider_ref
+                attempt.id, now=now, pid=pid, start_ticks=start_ticks, provider_ref=provider_ref,
+                expected_target=attempt.target,
             )
 
     def _reminder_outdated(self, task: Task, attempt: Attempt, now: float) -> bool:
@@ -649,11 +653,13 @@ class Dispatcher:
         self._clear_discovery_wait(attempt.id)
         # 自动重试到期后在发送前就失败（例如目标已不在）：最终 detail 同样补 autoRetried/firstReason，
         # 与立即告知正文「已自动重试 1 次」一致（不经 finish_send 的补记，§103.8 修 7）
-        if self.store.transition_delivery(
+        if not self.store.transition_delivery(
             attempt.id, expected=(Delivery.PENDING,), new=Delivery.FAILED, reason=reason, now=now,
-            detail=auto_retry_final_detail(attempt.options),
+            detail=auto_retry_final_detail(attempt.options), expected_target=attempt.target,
         ):
-            self.log("delivery_failed", {"task": short(attempt.task_id), "attempt": attempt.seq, "reason": reason})
+            # 迁移没发生（已不在 PENDING，或目标已被改投，§105.11 F1）：账本仍是原样，不计入本轮的 failed
+            return "skipped"
+        self.log("delivery_failed", {"task": short(attempt.task_id), "attempt": attempt.seq, "reason": reason})
         return "failed"
 
     def _clear_discovery_wait(self, attempt_id: str) -> None:

@@ -417,8 +417,9 @@ class BoundaryTests(FedCliCase):
             code, out, err = self.run_on("vm", "status", local_task.id)
         self.assertEqual(code, 0, err)
         self.assertEqual((resolved.call_count, probe.call_count, opened.call_count), (0, 0, 0))
-        # 只读连接两次：§104.13 第 1 条查联邦有没有同引用的任务（跨库歧义），§93.3 查后续任务
-        self.assertEqual(readonly.call_count, 2)
+        # 只读连接四次：§104.13 第 1 条查联邦有没有同引用的任务（跨库歧义），§93.3 查后续任务；命令前后的摘要刷新
+        # 各一次（§105.11 F11：status 前后读联邦库也用只读连接，原先这两次是可写打开、不在这个计数里）
+        self.assertEqual(readonly.call_count, 4)
 
         def steady(text: str) -> str:
             return re.sub(r"[0-9]+ 秒前", "N 秒前", text)  # 两次运行之间可能跨过一秒
@@ -1279,8 +1280,9 @@ class UnconfiguredMachineTests(unittest.TestCase):
         src = Path(__file__).resolve().parents[1] / "src"
         with tempfile.TemporaryDirectory() as home:
             state = Path(home) / "state"
+            # 子进程自建环境也不写 .pyc（§105.6）：否则在共享工作树的 src 下留下 __pycache__
             env = {"HOME": home, "AB_STATE_DIR": str(state), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
-                   "PYTHONPATH": str(src), "XDG_RUNTIME_DIR": str(Path(home) / "run")}
+                   "PYTHONPATH": str(src), "XDG_RUNTIME_DIR": str(Path(home) / "run"), "PYTHONDONTWRITEBYTECODE": "1"}
             result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True,
                                     timeout=120)
             self.assertEqual(result.returncode, 0, result.stderr)

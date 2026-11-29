@@ -31,7 +31,9 @@ from .model import (
     Provider,
     Task,
     TaskView,
+    adopted_by,
     describe,
+    effective_target,
 )
 from .paths import device_name
 from .store import Store, StoreError
@@ -167,7 +169,11 @@ def binding(attempt: Attempt) -> dict[str, Any]:
 
     observer 会话键用同一 opaque_id 复算：generation 精确匹配进程代际；session 只表示同一逻辑会话的当前行，
     同一 Claude 会话在原 pane 恢复后仍可匹配，但不证明进程代际未变。
+    被接手过（DESIGN §105.3）的尝试整组取接手会话（与 closure.delivered_endpoint 同口径），不混用原会话的投递证据。
     """
+    adopter = adopted_by(attempt)
+    if adopter is not None:
+        return endpoint_binding(adopter)
     target = attempt.target
     detail = attempt.delivery_detail
     delivered_pid = detail.get("deliveredPid")
@@ -306,10 +312,12 @@ def merge_deliveries(*sources: list[tuple[float, dict[str, Any]]]) -> list[dict[
     return merged[:DELIVERY_LIMIT]
 
 
-def open_federation(directory: Path) -> FederatedStore | None:
+def open_federation(directory: Path, *, readonly: bool = False) -> FederatedStore | None:
     """有联邦实例（库或配置存在）时打开联邦库供摘要读取；都没有返回 None（摘要水位与旧版逐字相同）。
 
     配置在而库缺失、或库打不开，都是「所需库不可读」：抛 summary_federation_unavailable，保持上一份摘要。
+    readonly：只读命令（status、wait）前后的摘要刷新用只读连接（§105.11 F11，与 §105.6 同口径）——摘要只读联邦库，
+    不设日志模式、不修 ACL、不迁移；打不开同样按「所需库不可读」处理。
     """
     if not (directory / FEDERATION_DB).exists():
         if (directory / FEDERATION_CONFIG).exists():
@@ -317,7 +325,7 @@ def open_federation(directory: Path) -> FederatedStore | None:
         return None
     from .federation.fedstore import FederatedStore  # layout: allow 联邦按需加载：无联邦实例的机器不导入
     try:
-        return FederatedStore.open(directory)
+        return FederatedStore.open_readonly(directory) if readonly else FederatedStore.open(directory)
     except StoreError as error:
         raise SummaryError("summary_federation_unavailable") from error
 
@@ -596,7 +604,8 @@ def defer_dues(snapshot: LedgerSnapshot) -> list[float]:
             and (due := attempt.defer_until) is not None]
 
 
-def publish(store: Store, directory: Path, *, force: bool = False, now: float | None = None) -> PublishResult:
+def publish(store: Store, directory: Path, *, force: bool = False, now: float | None = None,
+            readonly_federation: bool = False) -> PublishResult:
     """发布摘要。if-stale（默认）只在现有摘要结构有效、属于同一账本且修订号相同、而且上次生成之后没有定时项到期时跳过；
     force 总是重建。结果带下一个定时项的到期时刻（refresh_at），worker 到点再调一次。
 
@@ -606,7 +615,7 @@ def publish(store: Store, directory: Path, *, force: bool = False, now: float | 
     """
     try:
         with _lock(directory):
-            federation = open_federation(directory)
+            federation = open_federation(directory, readonly=readonly_federation)
             try:
                 # 无联邦实例时调用形状与旧版相同
                 snapshot = read_ledger(store) if federation is None else read_ledger(store, federation)
@@ -711,9 +720,11 @@ def _task_entry(
         }
     elif current is not None:
         bound = binding(current)
+        # 被接手过（§105.3）时 provider、显示名与绑定一样取接手会话，接手方可以是另一种 provider
+        receiver = effective_target(current)
         target = {
-            "provider": current.target.provider.value,
-            "label": _label(current.target),
+            "provider": receiver.provider.value,
+            "label": _label(receiver),
             "pane": bound["pane"],
             "role": current.role.value,
             "binding": bound,

@@ -15,8 +15,10 @@ from .codex_discovery import Discovery, discover
 from .local_transport import WindowsPlatform, IdentityEvidence
 from . import claude_discovery as claude
 
-# remind（§104.9 二）排给调用会话自己：要完整发现取到自己的端点（含 data_root），按写命令取证
-WRITES = frozenset({'send', 'report', 'retry', 'pause', 'resume', 'cancel', 'accept', 'close', 'note', 'remind'})
+# remind（§104.9 二）排给调用会话自己：要完整发现取到自己的端点（含 data_root），按写命令取证。
+# adopt（§105.3）要判原会话在不在，必须整体发现：只进 WRITES，不进 LIGHT（LIGHT 不发现 Codex 行，原会话会一律判不在）
+WRITES = frozenset({'send', 'report', 'retry', 'pause', 'resume', 'cancel', 'accept', 'close', 'note', 'remind',
+                    'adopt'})
 # note 只需调用方归属（消息头 from=），目标由任务决定，不做整体发现（§95.5.2）
 LIGHT = frozenset({'report', 'accept', 'close', 'pause', 'cancel', 'resume', 'note'})
 # todo（§104.9 六）只读，身份口径与 tasks --mine 相同
@@ -64,6 +66,26 @@ def endpoints() -> list[Endpoint]:
     result = evidence()
     return ([result.endpoint(row) for row in result.rows if row.eligible]
             if isinstance(result, Discovery) and result.complete else []) + list(claude_evidence().endpoints)
+
+
+def presence_endpoints() -> list[Endpoint]:
+    """判「原会话还在不在」用的端点（§105.11 可选项，Codex P3-01）：endpoints() 加上 Claude 同一 UUID 的重复注册。
+
+    重复注册不能当投递端点，但它是该会话仍在的正面证据；select_generation 会把同 ID 多代际判成歧义，即「在」。"""
+    return endpoints() + list(claude_evidence().duplicates)
+
+
+def provider_complete(provider: Provider) -> bool:
+    """本次命令的发现是否看全了该 provider（§105.3 判「原会话不在」用），与 WorkerDiscovery.provider_complete 同口径：
+    Codex 要 loaded 集合完整且每行元数据已核实、稳定；Claude 看注册表是否完整；Windows 不接的 provider 一律不完整。
+
+    endpoints() 在 Codex 发现不完整时一行 Codex 都不给，不先问这一句就会把还在的 Codex 会话判成不在。"""
+    if provider is Provider.CLAUDE:
+        return claude_evidence().complete
+    if provider is not Provider.CODEX:
+        return False
+    result = evidence()
+    return isinstance(result, Discovery) and result.complete and all(r.metadata_verified and r.stable for r in result.rows)
 
 
 def resolve(reference: str) -> Endpoint:

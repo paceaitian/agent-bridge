@@ -28,6 +28,9 @@ import uuid
 from .platforms import process as procfs
 from .ids import is_id_prefix, new_id
 from .model import (
+    ADOPTED_AT_OPTION,
+    ORIGIN_CLASS_OPTION,
+    ADOPTED_BY_OPTION,
     AUTO_RETRY_OPTION,
     CLOSURE_KIND,
     FYI_KIND,
@@ -51,6 +54,7 @@ from .model import (
     auto_retry_final_detail,
     pre_send_subset,
 )
+from .native_names import full_id_token
 from .paths import ensure_private_dir, state_dir
 from .transports.codex_native import native_id
 
@@ -155,8 +159,9 @@ _MIGRATE_V1_TO_V2: tuple[str, ...] = (
     "ALTER TABLE attempts ADD COLUMN options TEXT NOT NULL DEFAULT '{}'",
 )
 
+# origin（§105.3 接手发起方）存 EndpointRef.to_json() 文本，与建任务时写入的形状相同
 _TASK_FIELDS = frozenset(
-    {"control", "verdict", "accepted_at", "viewed_at", "closed_at", "close_reason"}
+    {"control", "verdict", "accepted_at", "viewed_at", "closed_at", "close_reason", "origin"}
 )
 _ARCHIVED_RISK_KEY = "archived_with_native_risk"
 # 账本修订号：由触发器在 tasks/attempts/events 任一行变化后递增，供摘要判断是否落后（DESIGN §45.14）
@@ -942,18 +947,23 @@ class Store:
         pid: int,
         start_ticks: str,
         provider_ref: str | None = None,
+        expected_target: EndpointRef | None = None,
     ) -> bool:
         """pending→sending；任务暂停/结束或已被别的进程领取时返回 False（结束回执不受暂停/结束限制）。
 
         外调前已知的原生消息 ID（Claude msg_id）在此一并落盘，结果不明时回执仍能关联。
+        expected_target 是调用方选定端点时依据的目标：账本里的目标已被改投（§105 接手）就不领取，
+        尝试留在 PENDING，下一轮按新目标处理（§105.11 F1）。
         """
         with self._transaction() as conn:
             row = conn.execute(
-                "SELECT a.task_id, a.seq, a.role, a.options, t.control, t.closed_at, t.accepted_at FROM attempts a"
-                " JOIN tasks t ON t.id = a.task_id WHERE a.id = ? AND a.delivery = 'pending'",
+                "SELECT a.task_id, a.seq, a.role, a.options, a.target, t.control, t.closed_at, t.accepted_at"
+                " FROM attempts a JOIN tasks t ON t.id = a.task_id WHERE a.id = ? AND a.delivery = 'pending'",
                 (attempt_id,),
             ).fetchone()
             if row is None or not _send_allowed(row):
+                return False
+            if expected_target is not None and EndpointRef.from_json(row["target"]) != expected_target:
                 return False
             conn.execute(
                 "UPDATE attempts SET delivery = 'sending', delivery_reason = NULL,"
@@ -1165,17 +1175,24 @@ class Store:
         now: float,
         provider_ref: str | None = None,
         detail: dict[str, Any] | None = None,
+        expected_target: EndpointRef | None = None,
     ) -> bool:
-        """条件迁移投递状态；当前状态不在 expected 中时不修改。"""
+        """条件迁移投递状态；当前状态不在 expected 中时不修改。
+
+        expected_target 给出时另要求账本里的目标没变：worker 按旧快照判出的「目标不在」等失败，不能落到已改投给
+        新会话的尝试上（§105.11 F1）。
+        """
         values = [delivery.value for delivery in expected]
         marks = ",".join("?" for _ in values)
         with self._transaction() as conn:
             row = conn.execute(
-                f"SELECT task_id, seq, provider_ref, delivery_detail FROM attempts"
+                f"SELECT task_id, seq, provider_ref, delivery_detail, target FROM attempts"
                 f" WHERE id = ? AND delivery IN ({marks})",
                 (attempt_id, *values),
             ).fetchone()
             if row is None:
+                return False
+            if expected_target is not None and EndpointRef.from_json(row["target"]) != expected_target:
                 return False
             merged = _load_dict(row["delivery_detail"])
             if detail:
@@ -1260,6 +1277,85 @@ class Store:
             else:
                 self._touch(conn, task_id, now)
             self._event(conn, task_id, event, now)
+
+    # ---- 会话接管（DESIGN §105） ----
+
+    def retarget_pending(self, attempt_id: str, *, target: EndpointRef) -> bool:
+        """把一条还在桥内排队（PENDING）的尝试改投 target；已领取、已发出或已失败的一律不动，返回是否改了。
+
+        条件写在 UPDATE 里：与 begin_send 的 pending→sending 互斥，改投与外调不会交错。
+        """
+        with self._transaction() as conn:
+            return conn.execute(
+                "UPDATE attempts SET target = ? WHERE id = ? AND delivery = 'pending'", (target.to_json(), attempt_id)
+            ).rowcount == 1
+
+    def adopt_origin(self, task_id: str, origin: EndpointRef, *, now: float, forced: bool,
+                     origin_class: str | None = None) -> int:
+        """接手发起方（§105.3）：同一事务里改任务 origin、记 origin_adopted，并把还在排队、发给原发起方的通知改投新发起方。
+
+        只改投发给发起方那一面的通知（结果回执、提醒、立即告知、沉默提醒）；结束回执、补充、催促与告知是发给干活那一面的，
+        发起方兼复核方时也不动。返回改投条数。事件 detail 只放完整 ID 与闭集值，不放名字、pane 与路径。
+        调用方负责在同一事务里先做资格判定（任务未结束、调用方不是原发起方等）。
+        origin_class 是新发起方的权限类别，记在任务 options 的 originClass：之后新建的工作尝试以它发出（§105.11 F6）。
+        """
+        with self._transaction() as conn:
+            row = conn.execute("SELECT origin, options FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                raise StoreError("task_not_found")
+            previous = EndpointRef.from_json(row["origin"])
+            moved = 0
+            if previous is not None:
+                for attempt in self.attempts(task_id):
+                    if (attempt.role is Role.NOTICE and attempt.delivery is Delivery.PENDING
+                            and attempt.target.same_session(previous)
+                            and not (attempt.is_closure or attempt.is_note or attempt.is_nudge or attempt.is_fyi)
+                            and self.retarget_pending(attempt.id, target=origin)):
+                        moved += 1
+            options = {**_load_dict(row["options"]), ORIGIN_CLASS_OPTION: origin_class}
+            conn.execute("UPDATE tasks SET origin = ?, options = ?, updated_at = ? WHERE id = ?",
+                         (origin.to_json(), _dump(options), now, task_id))
+            self._event(conn, task_id, "origin_adopted", now, detail={
+                "from": full_id_token(previous) if previous is not None else None,
+                "to": full_id_token(origin), "forced": forced, "retargeted": moved})
+        return moved
+
+    def adopt_executor(self, attempt_id: str, by: EndpointRef, *, now: float, forced: bool) -> int:
+        """接手执行方（§105.3）：在这次工作尝试的 options 里记 adoptedBy（接手会话的 EndpointRef）与 adoptedAt，
+        记 executor_adopted。不改 target：投递历史与证据仍属原会话；再次接手时覆盖前一位接手方。
+
+        同一事务里把还在排队、发给前一位接收方的这次尝试的补充改投接手方（否则它们投给已不在的会话、确定失败，
+        还会按 §103.2 告诉发起方「补充未送达」）。排队中的催促不改投而是作废（reminder_outdated）：接手时刻进了沉默
+        锚点，它投出前也会按过时作废；催促令牌按执行方这一代另起，接手方沉默时还能再催一次（§105.11 F7）。
+        返回改投条数（只算补充）。
+        """
+        with self._transaction() as conn:
+            row = conn.execute("SELECT task_id, seq, role, target, options FROM attempts WHERE id = ?",
+                               (attempt_id,)).fetchone()
+            if row is None:
+                raise StoreError("attempt_not_found")
+            if row["role"] == Role.NOTICE.value:
+                raise StoreError("attempt_not_reportable")
+            options = _load_dict(row["options"])
+            previous = EndpointRef.from_dict(options.get(ADOPTED_BY_OPTION)) or EndpointRef.from_json(row["target"])
+            options[ADOPTED_BY_OPTION] = by.to_dict()
+            options[ADOPTED_AT_OPTION] = now
+            conn.execute("UPDATE attempts SET options = ? WHERE id = ?", (_dump(options), attempt_id))
+            moved = 0
+            for attempt in self.attempts(row["task_id"]):
+                if attempt.delivery is not Delivery.PENDING:
+                    continue
+                if attempt.is_nudge and str(attempt.options.get(REMINDER_OPTION, "")).startswith(attempt_id):
+                    self.transition_delivery(attempt.id, expected=(Delivery.PENDING,), new=Delivery.CANCELLED,
+                                             reason="reminder_outdated", now=now)
+                elif (previous is not None and attempt.note_for_seq == row["seq"]
+                      and attempt.target.same_session(previous) and self.retarget_pending(attempt.id, target=by)):
+                    moved += 1
+            self._touch(conn, row["task_id"], now)
+            self._event(conn, row["task_id"], "executor_adopted", now, attempt_seq=row["seq"], detail={
+                "from": full_id_token(previous) if previous is not None else None,
+                "to": full_id_token(by), "forced": forced, "retargeted": moved})
+        return moved
 
     def add_event(
         self,

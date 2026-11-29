@@ -1,11 +1,12 @@
 """`ab todo`（DESIGN §104.3、§104.9 六）：只列需要调用方会话动手的事，每项带可照抄的命令。
 
-五类（身份与 `ab tasks --mine` 同口径，按会话 ID）：
+六类（身份与 `ab tasks --mine` 同口径，按会话 ID）：
 - 待你验收：你发起、已交结果；
 - 待你处理：你发起、需处理（受阻、失败、确定未送达、对方提问等）；
 - 待你汇报：你是当前交接的接收方、已交出、还没交结果，且不在提问等回答；
 - 待你复核：同上，复核尝试；
-- 对方沉默：你发起、满足沉默条件且已满 T。
+- 对方沉默：你发起、满足沉默条件且已满 T；
+- 可接手（§105.4）：你所在进程以前承载过的发起方或执行方已不在，可 ab adopt 接手（判定在 adopt.todo_item，排在最后）。
 
 本模块只做纯判定：本机任务与联邦权威任务（经 model_task/model_attempts 投影）共用 local_items；镜像上的汇报项由
 CLI 用 mirror.local_report_target 判定后调用 report_item。
@@ -32,6 +33,7 @@ from .model import (
     Work,
     ask_pending,
     describe,
+    effective_target,
     on_task_device,
 )
 from .native_names import remote_display
@@ -44,6 +46,8 @@ CATEGORY_LABELS: dict[str, str] = {
     "report": "待你汇报",
     "review": "待你复核",
     "silent": "对方沉默",
+    # §105.4：调用会话所在进程以前承载过的发起方或执行方已不在，可 ab adopt 接手；排在最后
+    "adopt": "可接手",
 }
 # 文字模式里同一项几条命令之间的分隔：全角竖线，整行照抄进 shell 不会被当成管道（§104.11 第 1 条）
 COMMAND_SEPARATOR = " ｜ "
@@ -123,7 +127,8 @@ def local_items(task: Task, attempts: list[Attempt], me: EndpointRef, *, now: fl
                                   (f'{command} note {ref} -m "问题"', f"{command} status {ref}")))
     # 待你汇报/复核只列已交出的尝试（§104.12 第 2 条）：确定未送达、拒收、等批准、结果不明的都不列，
     # 免得对没交到手的交接直接交终态结果；接收方汇报兼作送达证明的兼容规则留在汇报入口
-    if (current is not None and current.role is not Role.NOTICE and current.target.same_session(me)
+    # 接收方按有效目标认（§105.3）：被接手的尝试只列给接手方
+    if (current is not None and current.role is not Role.NOTICE and effective_target(current).same_session(me)
             and on_task_device(task, current) and not task.paused and current.delivery in HANDED_OVER and current.work in _OPEN_WORK
             and not ask_pending(current, attempts)):
         items.append(report_item(task.id, task.title, current, command=command, scope=scope, ref=ref))

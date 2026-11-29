@@ -763,6 +763,73 @@ class SteerDetailProjectionTests(unittest.TestCase):
             self.assertEqual(steer_detail({"steerRejected": code}), {"steerRejected": code})
 
 
+class DiagnosticDetailProjectionTests(unittest.TestCase):
+    """§105.10 跨设备投递诊断：写方与读方共用的闭集投影、阶段标签与尝试行文字。"""
+
+    FULL = {"autoRetried": True, "firstReason": "codex_deadline_before_send", "firstPreSendStage": "loaded",
+            "firstPreSendError": "_Timeout", "firstPreSendCause": "TimeoutError", "firstPreSendWinerror": 258,
+            "preSendStage": "read", "preSendError": "_Timeout", "preSendWinerror": 258, "codexVersion": "0.171.0",
+            "deliveredPid": 4242, "steerPath": "steered"}
+
+    def test_projection_keeps_exactly_the_closed_keys(self) -> None:
+        from agentstatus_bridge.federation.views import diagnostic_detail, synced_detail
+        diagnostics = {"autoRetried": True, "firstReason": "codex_deadline_before_send", "firstPreSendStage": "loaded",
+                       "preSendStage": "read"}
+        self.assertEqual(diagnostic_detail(self.FULL), diagnostics)
+        self.assertEqual(synced_detail(self.FULL), {**diagnostics, "steerPath": "steered"})
+        # 旧 A 的读法只投影 steer 两键：新键原样存下也不显示
+        self.assertEqual(steer_detail(self.FULL), {"steerPath": "steered"})
+        self.assertEqual(steer_detail(diagnostics), {})
+
+    def test_reader_drops_out_of_set_values_wrong_types_and_orphans(self) -> None:
+        from agentstatus_bridge.federation.views import diagnostic_detail
+        cases: dict[str, dict[str, object]] = {
+            "autoRetried 不是布尔 true": {"autoRetried": "true", "firstReason": "codex_deadline_before_send"},
+            "autoRetried 是 1": {"autoRetried": 1, "firstPreSendStage": "loaded"},
+            "没有 autoRetried 的首次键": {"firstReason": "codex_deadline_before_send", "firstPreSendStage": "loaded"},
+            "阶段不在闭集": {"preSendStage": "disk"},
+            "阶段类型不对": {"preSendStage": 3},
+            "多余键": {"preSendError": "Boom", "preSendWinerror": 5, "firstPreSendCause": "OSError", "note": "x"},
+        }
+        for name, detail in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(diagnostic_detail(detail), {})
+        self.assertEqual(diagnostic_detail({"autoRetried": True, "firstReason": "codex_preflight_failed",
+                                            "firstPreSendStage": "nowhere"}), {"autoRetried": True})
+
+    def test_stage_labels_and_closed_sets_agree(self) -> None:
+        from agentstatus_bridge import model
+        from agentstatus_bridge.labels import PRE_SEND_STAGE_LABELS
+        from agentstatus_bridge.platforms.windows import codex_delivery
+        self.assertIs(codex_delivery.PRE_SEND_STAGES, model.PRE_SEND_STAGES)
+        self.assertEqual(set(PRE_SEND_STAGE_LABELS), set(model.PRE_SEND_STAGES))
+
+    def test_attempt_line_text_for_partial_combinations(self) -> None:
+        from agentstatus_bridge.labels import delivery_diagnostic_text, reason_text
+        deadline = reason_text("codex_deadline_before_send")
+        cases = [
+            ({"autoRetried": True, "firstReason": "codex_deadline_before_send", "firstPreSendStage": "loaded"}, "queued",
+             [f"首次未送达（阶段 查已加载会话，{deadline}），60 秒后自动重试成功"]),
+            ({"autoRetried": True}, "delivered", ["首次未送达，60 秒后自动重试成功"]),
+            # Linux 的服务繁忙没有发送前阶段
+            ({"autoRetried": True, "firstReason": "codex_server_overloaded"}, "queued",
+             [f"首次未送达（{reason_text('codex_server_overloaded')}），60 秒后自动重试成功"]),
+            # 未来的执行设备新增了重试原因：本机不认识就不说原因
+            ({"autoRetried": True, "firstReason": "future_reason", "firstPreSendStage": "loaded"}, "failed",
+             ["首次未送达（阶段 查已加载会话），60 秒后自动重试了一次"]),
+            ({"autoRetried": True, "firstPreSendStage": "connect", "preSendStage": "read"}, "failed",
+             ["首次未送达（阶段 连接 daemon），60 秒后自动重试了一次", "发送前停在「读会话状态」"]),
+            ({"preSendStage": "boundary"}, "failed", ["发送前停在「登记发送边界」"]),
+            ({}, "queued", []),
+            ({"autoRetried": True}, "unknown", ["首次未送达，60 秒后自动重试了一次"]),  # 送达不明不写「成功」
+        ]
+        for detail, delivery, expected in cases:
+            with self.subTest(detail=detail, delivery=delivery):
+                text = delivery_diagnostic_text(detail, delivery=delivery)
+                self.assertEqual(text, expected)
+                self.assertFalse(any("（）" in part for part in text))
+
+
 class EvidenceColumnTests(FedCliCase):
     """§97.2 第 4 条 r2（两方 r0 审计 P2-1/P3-1）：证据正文里与列同名的键（evidenceNo、deliveryDevice）不得覆盖列值。
     两端的 status（文本与 --json）、tasks、wait 都不抛异常，detail 挂在正确的那一行上。"""

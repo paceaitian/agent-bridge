@@ -26,15 +26,18 @@ from .labels import (
     shown_reason,
     role_label,
     review_capacity_hint,
+    review_reroute_action,
     notification_capacity_hint,
     clock_text,
     clock_time,
     deferred_due,
+    adopted_note,
     reminded_label,
     silent_minutes,
     utc_offset,
 )
 from .model import (
+    ADOPTED_AT_OPTION,
     CLOSURE_KIND,
     CLOSURE_STATE_OPTION,
     FOR_SEQ_OPTION,
@@ -50,7 +53,9 @@ from .model import (
     Provider,
     Role,
     Task,
+    adopted_by,
     describe,
+    effective_target,
 )
 from .naming import command_name
 from .store import CAPACITY_CODES, Store
@@ -167,6 +172,11 @@ def _attempt_document(attempt: Attempt, *, include_body: bool, names: NameBook =
         document[FOR_SEQ_OPTION] = attempt.note_for_seq
     elif attempt.is_fyi:
         document[NOTICE_KIND_OPTION] = FYI_KIND  # 一句话告知（DESIGN §95.5.7）
+    adopter = adopted_by(attempt)
+    if adopter is not None:
+        # 接手执行方（DESIGN §105.3）：target 仍是原投递目标，另给接手会话；没被接手的尝试不出现这两个键
+        document["adoptedBy"] = _ref_document(adopter, names)
+        document["adoptedAt"] = attempt.options.get(ADOPTED_AT_OPTION)
     if include_body:
         document["body"] = attempt.body
     return document
@@ -314,7 +324,10 @@ def _print_task(
             print(f"  {role_label(attempt)} #{attempt.seq} → {names.text(attempt.target)}（{delivery}）")
         else:
             work = "" if attempt.role is Role.NOTICE else f"；工作：{WORK_LABELS[attempt.work]}"
-            print(f"  #{attempt.seq} {role_label(attempt)} → {names.text(attempt.target)}：{delivery}{work}")
+            adopter = adopted_by(attempt)
+            # 投递历史仍写原目标；被接手过（§105.3）另注接手会话
+            adopted = f"（已由 {names.text(adopter)} 接手）" if adopter is not None else ""
+            print(f"  #{attempt.seq} {role_label(attempt)} → {names.text(attempt.target)}{adopted}：{delivery}{work}")
         for line in _describe_result(attempt.result):
             print(f"      {line}")
         deferred = defer_line(attempt, now)
@@ -325,7 +338,7 @@ def _print_task(
                 print(f"      | {line}")
     if hint.stopped_at is not None and view.current is not None:
         print(
-            f"提示：{names.text(view.current.target)} 这一轮已在 {_clock_with_offset(hint.stopped_at)} 结束，但还没有汇报"
+            f"提示：{names.text(effective_target(view.current))} 这一轮已在 {_clock_with_offset(hint.stopped_at)} 结束，但还没有汇报"
             f"（可能忘了运行 {cmd} report，或在等人回复）；可去对方会话查看或请它补报；确需重发用 "
             f"{cmd} retry {short(task.id)} --force（对方可能已在执行），不再需要可 {cmd} close {short(task.id)}"
         )
@@ -338,16 +351,30 @@ def _print_task(
             and current.delivery is Delivery.QUEUED
             and current.consumption is not Consumption.LEFT_QUEUE
         )
+        from .adopt import adoptable_work  # layout: allow 只读判定，避免 adopt→closure→views 的导入环
+        review = current.role is Role.REVIEW
         if maybe_queued:
             action = (
                 f"消息尚未确认离开 Codex 队列，若仍在，恢复同一 thread 后可能继续执行，勿直接重发；"
                 f"确需 {cmd} retry {ref} --force 重发或加 --to 改派，都可能重复执行"
             )
+        elif review:
+            # 复核方换了会话不能接手（§105.2）：由发起方确认重复复核的风险后改派（§105.11 F3）；这一行只在复核已送达、
+            # 还没汇报时出现，与接手拒绝说明的「复核已送达未交结论」同一态，写法共用（§105.11 第二轮）
+            action = review_reroute_action(cmd, ref)
         else:
             action = f"确已退出可恢复该会话后 {cmd} retry {ref} --force 重发（对方可能已处理过），或加 --to 改派"
+        # §105.4、§105.11 F3：只有可接手的交接才提示 adopt，写明 --as executor（照抄不会接成发起方）；复核方不接手
+        adoptable = adoptable_work(task, attempts)
+        if adoptable is not None and adoptable.id == current.id:
+            tail = f"；若它已换成新会话（/clear、/new），新会话可 {cmd} adopt {ref} --as executor 接手"
+        elif review:
+            tail = "；复核方换成新会话时不能接手"
+        else:
+            tail = ""
         print(
-            f"提示：当前未发现 {names.text(current.target)} 的会话（可能已退出，也可能暂时无法识别），还没有汇报，"
-            f"先去确认；{action}；不再需要可 {cmd} close {ref}"
+            f"提示：当前未发现 {names.text(effective_target(current))} 的会话（可能已退出，也可能暂时无法识别），还没有汇报，"
+            f"先去确认；{action}；不再需要可 {cmd} close {ref}{tail}"
         )
     step = _next_step(task, attempts)
     if not withdrawals["readable"]:
@@ -382,6 +409,9 @@ def _local_event_text(event: Mapping[str, Any]) -> tuple[str, object]:
     extra = detail.get("note") or detail.get("text") or reason_text(detail.get("reason"))
     if kind == "origin_reminded" and silent_minutes(detail) is not None:
         extra = ""  # 沉默提醒的分钟数已写进标签，原因不再重复（缺分钟数时照常写原因）
+    adopted = adopted_note(kind, detail)
+    if adopted is not None:
+        extra = adopted  # 接手事件（§105.3）：只标强接，完整 ID 留在 --json
     if kind == 'notification_skipped' and detail.get('reason') in CAPACITY_CODES:
         extra = notification_capacity_hint(detail['reason'])
     elif kind == 'review_skipped_capacity' and detail.get('reason') in CAPACITY_CODES:

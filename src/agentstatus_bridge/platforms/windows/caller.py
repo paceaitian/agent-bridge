@@ -82,7 +82,8 @@ def _identify(*, pid: int | None, environ: Mapping[str, str] | None,
             return refused
         endpoint = Endpoint(EndpointRef(Provider.CODEX, thread, pid_value, closest.stored_generation(),
                                       label=label,
-                                      data_root=result.root_identity))
+                                      data_root=result.root_identity),
+                            generation_source='daemon')  # 代际取自 daemon，不能判同进程换会话（§105.11 F4）
         return Caller(endpoint, None, 'windows-daemon', marked)
     if marked or agents:
         # W1 real hook registrations are unverified. Names/fixtures are not proof.

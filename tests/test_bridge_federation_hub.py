@@ -642,8 +642,10 @@ class SchemaTests(HubTestCase):
 
 class StdioProcessTests(HubTestCase):
     def test_real_stdio_entry(self) -> None:
+        # 子进程自建环境也不写 .pyc（§105.6）
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.root), "LANG": "C.UTF-8",
-               "PYTHONPATH": str(SRC), "SSH_USER_AUTH": self.auth_file(f"publickey {self.key_a}"),
+               "PYTHONPATH": str(SRC), "PYTHONDONTWRITEBYTECODE": "1",
+               "SSH_USER_AUTH": self.auth_file(f"publickey {self.key_a}"),
                "SSH_ORIGINAL_COMMAND": "rm -rf /"}  # 入口不解释原始命令
         proc = subprocess.Popen([sys.executable, "-P", "-m", "agentstatus_bridge", "hub", "--state-dir",
                                  str(self.root / "hub"), "stdio", "--device", "vm"],
@@ -671,7 +673,8 @@ class StdioProcessTests(HubTestCase):
     def test_add_device_prints_forced_command(self) -> None:
         key_file = self.root / "relay.pub"
         key_file.write_text(self.key_x + "\n", encoding="utf-8")
-        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.root), "PYTHONPATH": str(SRC)}
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(self.root), "PYTHONPATH": str(SRC),
+               "PYTHONDONTWRITEBYTECODE": "1"}
         out = subprocess.run([sys.executable, "-P", "-m", "agentstatus_bridge", "hub", "--state-dir",
                               str(self.root / "hub"), "add-device", "--name", "wsl", "--public-key-file",
                               str(key_file), "--command-path", "/opt/ab/bin/agent-bridge"],

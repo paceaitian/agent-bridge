@@ -263,7 +263,10 @@ class ReasonTextCommandTests(unittest.TestCase):
         # §95.5 的 note_no_active_attempt（改用 retry/send）与 note_task_paused（先 resume）提示用当前入口名。
         # §103.3 的 target_remote_invalid 提示用当前入口名的 peers --device 核对对方目录。
         # §104.9 二的 remind_requires_session 用当前入口名写 remind 命令。
-        self.assertEqual(len(carriers), 22, carriers)
+        # §105.3 的 adopt_requires_session、adopt_remote_executor_unsupported 用当前入口名；§105.11 F5 的 adopt_requires_inbox
+        # 同样。§105.11 第二轮：静态文案不再带可照抄的动作命令，adopt_nothing 去掉「retry --to 改派」后不再含入口名（26→25），
+        # 另两条改为指向 status / peers。
+        self.assertEqual(len(carriers), 25, carriers)
         for code in labels.REASON_TEXTS:
             with self.subTest(code=code):
                 self.assertNotIn(labels.PLACEHOLDER, labels.reason_text(code, command="testcmd"))

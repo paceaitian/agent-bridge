@@ -55,7 +55,7 @@ from .attachments import REFERENCE_NOTICE, AttachmentError
 from .codec import is_slug
 from .fedstore import FederatedStore, FedAttempt, FedTask, dump, load_dict
 from .relay import RelayPaths, local_blob
-from .views import model_attempt, model_attempts, model_task, remote_text, steer_detail
+from .views import model_attempt, model_attempts, model_task, remote_text, synced_detail
 
 LogFn = Callable[[str, Mapping[str, object]], None]
 REMINDER_RETRY_MS = 60_000
@@ -291,19 +291,28 @@ class FederationDispatcher:
         """intent 之前确定失败/抑制：同事务写 native 终态与证据；这类失败可证明从未外调。"""
         now = self.clock()
         with self.store.transaction() as conn:
+            if state == "failed":
+                current = self.store.attempt_by_msg(attempt.msg_id)
+                if current is None or current.target != attempt.target:
+                    # 失败是按快照里的目标判的（目标不在、换根等）；期间被改投就不落失败，下一轮按新目标处理（§105.11 F1）
+                    return "skipped"
             target_state = "suppressed" if state == "cancelled" else "finished"
             result: dict[str, Any] = {"reason": reason}
+            evidence: dict[str, Any] = {"state": state, "reason": reason, "at": now}
             if state == "failed":
-                # 自动重试到期后在发送前就失败：本机 result_json 同样补 autoRetried/firstReason（§103.8 修 7）
+                # 自动重试到期后在发送前就失败：本机 result_json 同样补 autoRetried/firstReason（§103.8 修 7），
+                # 证据只带其中的闭集键回传 A（§105.10）
                 native = self.store.native(attempt.msg_id)
                 result.update(auto_retry_final_detail(load_dict(native["result_json"]) if native is not None else {}))
+                detail = synced_detail(result)
+                if detail:
+                    evidence["detail"] = detail
             changed = conn.execute(
                 "UPDATE fed_native_sends SET state=?, result_json=? WHERE msg_id=? AND state='prepared'"
                 " AND intent_at IS NULL", (target_state, dump(result), attempt.msg_id)).rowcount
             if changed != 1:
                 return "skipped"
-            mirror.record_evidence(self.store, self.ident, task, attempt, {"state": state, "reason": reason, "at": now},
-                                   now=now)
+            mirror.record_evidence(self.store, self.ident, task, attempt, evidence, now=now)
             self.store.set_inbox_state(attempt.msg_id, state="applied", expected=("ready",))
         self._missing_since.pop(attempt.msg_id, None)
         self.log("federation_delivery_failed" if state == "failed" else "federation_suppressed",
@@ -576,6 +585,10 @@ class FederationDispatcher:
                 actual = "reference" if row["transfer"] == "reference" else str(row["file_identity_json"])
                 if row["transfer"] == "blob" and row["state"] != "ready" or expected != actual:
                     return False  # 附件状态在核验与领取之间变了：下一轮重新核验
+            if current.target != attempt.target:
+                # 核验之后被改投（§105 权威端接发起方改投排队通知）：不同绑定的 revision 可能恰好相等，先比目标本身，
+                # 下一轮按新目标重新核验（§105.11 F1）
+                return False
             binding = self.store.binding(current.target.remote.endpoint_id)
             if (int(binding["revision"]) if binding is not None else None) != binding_revision:
                 return False  # 本机端点绑定在核验与领取之间换了代际/根：下一轮按新绑定重新核验
@@ -636,10 +649,6 @@ class FederationDispatcher:
                                                         "reason": outcome.reason, **pre_send_subset(outcome.detail)})
                 return
         evidence: dict[str, Any] = {"state": outcome.delivery.value, "reason": outcome.reason, "at": now}
-        detail = steer_detail(outcome.detail)
-        if detail:
-            # 只带闭集细节（steer 通道与拒绝码），随证据回传权威端；版本、进程等明细不出本机（§97.3）
-            evidence["detail"] = detail
         result: dict[str, Any] = {"delivery": outcome.delivery.value, "reason": outcome.reason,
                                   "providerRef": outcome.provider_ref, "deliveredPane": live.ref.pane,
                                   "deliveredPid": live.ref.pid}
@@ -648,8 +657,13 @@ class FederationDispatcher:
         try:
             with self.store.transaction() as conn:
                 native = self.store.native(attempt.msg_id)
-                # 只记在本机 result_json：A 拿不到「是否自动重试过」与首次诊断（证据不加新键，§103.1）
-                result.update(auto_retry_final_detail(load_dict(native["result_json"]) if native is not None else {}))
+                retried = auto_retry_final_detail(load_dict(native["result_json"]) if native is not None else {})
+                result.update(retried)
+                # 证据只带闭集细节回传权威端：steer 通道与拒绝码（§97.3），是否自动重试过、首次原因与首次/最终的
+                # 发送前阶段（§105.10）；版本、进程、异常类别与 winerror 等明细只留在本机 result_json
+                detail = synced_detail({**outcome.detail, **retried})
+                if detail:
+                    evidence["detail"] = detail
                 conn.execute("UPDATE fed_native_sends SET state=?, result_json=? WHERE msg_id=? AND state='intent'",
                              (final, dump(result), attempt.msg_id))
                 current, task = self._load(attempt.msg_id)

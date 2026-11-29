@@ -311,7 +311,8 @@ class ReadTests(unittest.TestCase):
             'full = R._read_arg(start)\n'
             'print(arg.complete, len(arg.text), full.complete, len(full.text))\n')
         src = Path(R.__file__).resolve().parents[3]
-        done = subprocess.run([sys.executable, '-I', '-c', f'import sys; sys.path.insert(0, {str(src)!r})\n' + probe],
+        # -I 会忽略 PYTHONDONTWRITEBYTECODE，另加 -B 才不在 src 下留 __pycache__（§105.6）
+        done = subprocess.run([sys.executable, '-I', '-B', '-c', f'import sys; sys.path.insert(0, {str(src)!r})\n' + probe],
                               capture_output=True, text=True, timeout=60)
         self.assertEqual((done.returncode, done.stdout.split()), (0, ['False', '256', 'True', '255']), done.stderr[-300:])
 

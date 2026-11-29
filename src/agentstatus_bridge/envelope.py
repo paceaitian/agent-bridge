@@ -202,9 +202,29 @@ def render(task: Task, attempt: Attempt, *, sender: str, device: str, command: s
         lines.append("")
         lines.append(f"（AgentStatus 协作桥通知；查看详情：{command} status {task.id[:8]}{route}）")
         return "\n".join(lines)
-    base = f"{command} report {task.id}{route} --attempt {attempt.seq}"
     lines.append("")
-    lines.append("---")
+    lines.extend(report_footer(task.id, attempt, command=command, route=route))
+    return "\n".join(lines)
+
+
+def report_commands(task_id: str, attempt: Attempt, *, command: str, route: str = "") -> list[dict[str, str]]:
+    """汇报页脚里的各条命令，供 `ab adopt --json` 的 reportCommands（§105.11 F14）：与文字页脚同一份，逐条
+    {label, command}；command 里的方括号是可选项，与页脚原文一致。"""
+    found: list[dict[str, str]] = []
+    for line in report_footer(task_id, attempt, command=command, route=route):
+        if line.startswith("- ") and "：" in line:
+            label, text = line[2:].split("：", 1)
+            found.append({"label": label, "command": text})
+    return found
+
+
+def report_footer(task_id: str, attempt: Attempt, *, command: str, route: str = "") -> list[str]:
+    """交接/复核消息的汇报页脚（从 `---` 起）：每条都是带 `--attempt N` 的完整命令。
+
+    交接消息与 `ab adopt` 接手执行方的输出共用这一份（DESIGN §105.3）：接手方可能从没收到过交接，或已 /clear 掉上下文。
+    """
+    base = f"{command} report {task_id}{route} --attempt {attempt.seq}"
+    lines = ["---"]
     if attempt.role is Role.REVIEW:
         lines.extend(
             [
@@ -226,7 +246,7 @@ def render(task: Task, attempt: Attempt, *, sender: str, device: str, command: s
                 f'- 受阻或无法完成：{base} --blocked --note "原因"',
             ]
         )
-    return "\n".join(lines)
+    return lines
 
 
 def parse_header(text: str) -> Header | None:

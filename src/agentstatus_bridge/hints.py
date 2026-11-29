@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from .model import Attempt, Consumption, Delivery, Endpoint, Provider, Role, Runtime, Work, ask_pending
+from .model import ADOPTED_AT_OPTION, Attempt, Consumption, Delivery, Endpoint, Provider, Role, Runtime, Work, \
+    adopted_by, ask_pending
 
 # 轮次结束后留给对方补交汇报的时间，避免在它刚结束、汇报命令尚未落账时误提示
 STOPPED_GRACE_SECONDS = 60.0
@@ -64,20 +65,26 @@ def stopped_without_report(
         return None
     if attempts is not None and ask_pending(attempt, attempts):
         return None
+    adopted = adopted_by(attempt) is not None
     if (
-        attempt.target.provider is Provider.CODEX
+        not adopted
+        and attempt.target.provider is Provider.CODEX
         and attempt.delivery is Delivery.QUEUED
         and attempt.consumption is not Consumption.LEFT_QUEUE
     ):
         # 仍是“已入队”说明对方还没汇报过（汇报会在同一事务里改为已送达）：此时只有确证已离开队列，
         # 才说明它结束的那一轮处理过这条消息；查询失败或尚未观察都不算离队。汇报过则不再看早先的队列样本。
+        # 被接手过（§105.3）的尝试不看：队列项属于原会话，接手方从 adopt 的输出拿到任务，不经这条队列
         return None
     if endpoint is None or pane is None or not pane.fresh:
         return None
     if endpoint.runtime is not Runtime.IDLE or pane.runtime is not Runtime.IDLE:
         return None
     ended = pane.last_turn_ended_at
-    marks = [value for value in (attempt.delivery_at, attempt.work_at, since) if value is not None]
+    # 被接手过的尝试，接手时刻也是起点：接手之前那一轮的结束不能替接手方作证（§105.3）
+    adopted_at = attempt.options.get(ADOPTED_AT_OPTION) if adopted else None
+    adopted_mark = float(adopted_at) if isinstance(adopted_at, int | float) and not isinstance(adopted_at, bool) else None
+    marks = [value for value in (attempt.delivery_at, attempt.work_at, since, adopted_mark) if value is not None]
     if ended is None or not marks or ended <= max(marks):
         return None
     if now - ended < grace:

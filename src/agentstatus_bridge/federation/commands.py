@@ -30,6 +30,8 @@ from ..labels import (
     NOTE_LABEL,
     REASON_TEXTS,
     TRANSPORT_EVENT_LABELS,
+    adopted_note,
+    delivery_diagnostic_text,
     notification_capacity_hint,
     deferred_due,
     reason_registered,
@@ -68,7 +70,7 @@ from .refs import TargetRef, WireActor
 from .relay import STOP_STATES, Relay, RelayPaths, ssh_connector
 from .relay_control import RelayDiagnostics, StopController, config_disabled, install_sigterm
 from .relay_control import valid_distribution_version
-from .views import model_attempt, model_task, steer_detail
+from .views import diagnostic_detail, model_attempt, model_task, synced_detail
 
 RELAY_LOCK = "federation-relay.lock"
 # 待传超过 30 分钟叠加「远端离线/传输未恢复」提示（§88.6）；只是提示，不改业务状态
@@ -103,8 +105,12 @@ def configured(root: Path) -> bool:
     return (root / fed_config.CONFIG_NAME).exists()
 
 
-def open_runtime(root: Path, *, require_enabled: bool = True) -> Runtime:
-    """核配置与 expectedStateRoot 后打开联邦库；绝不新建，库缺失报 federation_store_missing。"""
+def open_runtime(root: Path, *, require_enabled: bool = True, readonly: bool = False) -> Runtime:
+    """核配置与 expectedStateRoot 后打开联邦库；绝不新建，库缺失报 federation_store_missing。
+
+    readonly（§105.6，Codex §104 第 3 轮 P2-03）：只读命令（status、wait）用 open_readonly，不设日志模式、不修 ACL、
+    不迁移；实例身份（deviceId/hubId 与配置配对）照样核对。「要不要可写连接」与「要不要求联邦已启用」是两件事，
+    分别由 readonly 与 require_enabled 决定。"""
     try:
         config = fed_config.load(root)
     except fed_config.ConfigError as error:
@@ -120,7 +126,7 @@ def open_runtime(root: Path, *, require_enabled: bool = True) -> Runtime:
     if not (root / FED_DB_NAME).exists():
         raise FedCliError("federation_store_missing", 8)
     try:
-        store = FederatedStore.open(root)
+        store = FederatedStore.open_readonly(root) if readonly else FederatedStore.open(root)
     except StoreError as error:
         raise FedCliError(error.code, 8) from error
     try:
@@ -136,12 +142,14 @@ def open_runtime(root: Path, *, require_enabled: bool = True) -> Runtime:
     return Runtime(root, config, store, Identity(config.device_id, config.device_name, config.hub_id), _paths(root))
 
 
-def try_runtime(root: Path) -> Runtime | None:
-    """查询/回退路径用：未配置或打不开都返回 None（不能让联邦故障打断本机命令）；停用后仍可读历史。"""
+def try_runtime(root: Path, *, readonly: bool = False) -> Runtime | None:
+    """查询/回退路径用：未配置或打不开都返回 None（不能让联邦故障打断本机命令）；停用后仍可读历史。
+
+    readonly 见 open_runtime：只读命令不以可写方式打开联邦库。"""
     if not configured(root):
         return None
     try:
-        return open_runtime(root, require_enabled=False)
+        return open_runtime(root, require_enabled=False, readonly=readonly)
     except FedCliError:
         return None
 
@@ -221,6 +229,22 @@ def _actor(rt: Runtime, ref: EndpointRef) -> WireActor:
     except directory.DirectoryError as error:
         raise FedCliError(error.code, 2) from error
     return authority.actor_for(bound, wire_token=full_id_token(ref))
+
+
+def adopt_origin(rt: Runtime, task: FedTask, ref: EndpointRef, *, forced: bool,
+                 origin_class: str | None = None) -> tuple[FedTask, int]:
+    """权威设备上由本机会话 ref 接手发起方（DESIGN §105.3）：与 send 同样绑定持久 endpointId 与逻辑发送者，交 authority
+    在一个事务里改 origin/originActor、改投排队中的通知并把新 checkpoint 发给成员；返回 (任务, 改投条数)。"""
+    try:
+        origin = directory.bind_local(rt.store, rt.ident.device_id, ref, verified_name=None)
+    except directory.DirectoryError as error:
+        raise FedCliError(error.code, 2) from error
+    actor = authority.actor_for(origin, wire_token=full_id_token(ref))  # actor 一律完整 ID，与 _actor 同口径
+    try:
+        return authority.adopt_origin(rt.store, rt.ident, task, origin=origin, actor=actor, forced=forced,
+                                      now=now_ms(), origin_class=origin_class)
+    except StoreError as error:
+        raise FedCliError(error.code) from error
 
 
 # ---- send ----
@@ -663,8 +687,8 @@ def delivery_reason(attempt: FedAttempt) -> str | None:
     return raw if isinstance(raw, str) and _REASON_SHAPE.fullmatch(raw) else "unknown"
 
 
-def delivery_detail(rt: Runtime, attempt: FedAttempt) -> dict[str, str]:
-    """跨设备投递细节闭集（§97.3）：两端都从 fed_evidence 读该尝试高水位那一行的 detail，按闭集过滤。
+def delivery_detail(rt: Runtime, attempt: FedAttempt) -> dict[str, object]:
+    """跨设备投递细节闭集（§97.3，§105.10 加投递诊断四键）：两端都从 fed_evidence 读该尝试高水位那一行的 detail，按闭集过滤。
 
     高水位行要与显示的投递状态、原因码一致；它没有 detail 时才往低号找，而且只在投递状态与原因码都与高水位行相同
     时找，一旦不同就省略——不把一行的 state/reason 与另一行的 steerPath 拼在一起。A 升级前收到的证据同样可读。
@@ -679,7 +703,7 @@ def delivery_detail(rt: Runtime, attempt: FedAttempt) -> dict[str, str]:
         if (row.get("state"), row.get("reason")) != (high.get("state"), high.get("reason")):
             return {}
         raw = row.get("detail")
-        detail = steer_detail(raw) if isinstance(raw, dict) else {}  # pyright: ignore[reportUnknownArgumentType]
+        detail = synced_detail(raw) if isinstance(raw, dict) else {}  # pyright: ignore[reportUnknownArgumentType]
         if detail:
             return detail
     return {}
@@ -745,9 +769,18 @@ def _event_rows(rt: Runtime, task: FedTask, limit: int) -> list[dict[str, Any]]:
 
 
 def _evidence_rows(rt: Runtime, attempt: FedAttempt) -> list[dict[str, Any]]:
-    """A 收到的该尝试全部投递证据（fed_evidence），每条只取闭集的四个键；at 是投递设备的钟（秒）。"""
-    return [{"no": row.get("evidenceNo"), "state": row.get("state"), "reason": row.get("reason"),
-             "at": _seconds(row.get("at"))} for row in rt.store.evidence(attempt.msg_id)]
+    """A 收到的该尝试全部投递证据（fed_evidence），每条取闭集的四个键；at 是投递设备的钟（秒）。
+
+    该条证据带投递诊断时（§105.10）再摊开 autoRetried/firstReason/firstPreSendStage/preSendStage，读时按闭集再过滤
+    一遍（旧版或异常的写方可能写进别的键或闭集外的值）；没有就不出现这些键。
+    """
+    rows: list[dict[str, Any]] = []
+    for row in rt.store.evidence(attempt.msg_id):
+        raw = row.get("detail")
+        rows.append({"no": row.get("evidenceNo"), "state": row.get("state"), "reason": row.get("reason"),
+                     "at": _seconds(row.get("at")),
+                     **(diagnostic_detail(raw) if isinstance(raw, dict) else {})})  # pyright: ignore[reportUnknownArgumentType]
+    return rows
 
 
 def _fed_reason_text(value: object) -> str:
@@ -788,6 +821,9 @@ def fed_event_text(event: Mapping[str, Any]) -> tuple[str, object]:
             label = unknown_text(kind)
     reason = detail.get("reason")
     extra: object = "" if kind == "origin_reminded" and silent_minutes(detail) is not None else _fed_reason_text(reason)
+    adopted = adopted_note(kind, detail)
+    if adopted is not None:
+        extra = adopted  # 接手事件（§105.3），与本机时间线同一附注
     if kind == "report_rejected" and "kind" in detail:
         extra = "；".join(part for part in (str(extra), f"类别 {report_kind_text(detail.get('kind'))}") if part)
     if kind == "notification_skipped" and reason in CAPACITY_CODES:
@@ -879,6 +915,8 @@ def task_lines(rt: Runtime, task: FedTask, *, now: int, show_body: bool = False)
             causes.append(f"steer：{steer['steerPath']}")
         if "steerRejected" in steer:
             causes.append(f"steer 拒绝：{steer['steerRejected']}")
+        # 执行设备回传的投递诊断（§105.10）：自动重试过一次、最终在发送前哪一步失败
+        causes.extend(delivery_diagnostic_text(steer, delivery=str(row["delivery"])))
         cause = f"（{'；'.join(causes)}）" if causes else ""
         label = (f"{NOTE_LABEL} #{row['seq']}" if row.get("noticeKind") == "note"
                  else f"{FYI_LABEL} #{row['seq']}" if row.get("noticeKind") == "fyi" else f"#{row['seq']} {row['role']}")
@@ -916,13 +954,19 @@ def task_lines(rt: Runtime, task: FedTask, *, now: int, show_body: bool = False)
     return lines
 
 
-def list_tasks(rt: Runtime, *, include_finished: bool, wanted: TaskFilter | None = None) -> list[FedTask]:
-    """tasks 的联邦部分，最近同步在前；有筛选时先取全部候选再筛、留最新的 200 条（DESIGN §93.1）。"""
-    if wanted is None or not wanted.active:
+def list_tasks(rt: Runtime, *, include_finished: bool, wanted: TaskFilter | None = None,
+               keep: Callable[[FedTask], bool] | None = None) -> list[FedTask]:
+    """tasks 的联邦部分，最近同步在前；有筛选时先取全部候选再筛、留最新的 200 条（DESIGN §93.1）。
+
+    keep 是调用方另加的筛选（`--orphaned` 要按本轮发现判原会话在不在，§105.3）：同样在截取之前判，
+    否则较早仍待接手的任务会被之后积累的历史挤掉（§105.11 F10）。
+    """
+    if (wanted is None or not wanted.active) and keep is None:
         tasks = rt.store.tasks(include_finished=include_finished)
     else:
         candidates = rt.store.tasks(include_finished=include_finished, limit=-1)
-        tasks = [item for item in candidates if matches(rt, item, wanted)][:TASK_LIST_LIMIT]
+        tasks = [item for item in candidates if (wanted is None or matches(rt, item, wanted))
+                 and (keep is None or keep(item))][:TASK_LIST_LIMIT]
     return sorted(tasks, key=lambda item: item.last_sync_at, reverse=True)
 
 

@@ -543,6 +543,11 @@ class DaemonCallerTests(DaemonBase):
         assert caller.endpoint is not None
         ref = caller.endpoint.ref
         self.assertEqual((ref.pid, ref.pane, ref.native_id, caller.via), (900, None, T3, "daemon"))
+        # §105.11 F4：代际取自 app-server，标为 daemon 来源（不能拿来判同进程换会话）；有窗口的那一支仍是界面进程
+        self.assertEqual(caller.endpoint.generation_source, "daemon")
+        shown = self.caller(T1).endpoint
+        assert shown is not None
+        self.assertEqual(shown.generation_source, "process")
         attempt = Mock(
             target=EndpointRef(Provider.CODEX, T3, pid=1000, start_ticks="100"),
             delivery_detail={"deliveredPid": 1000, "deliveredStart": "100"},

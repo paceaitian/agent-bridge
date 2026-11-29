@@ -159,7 +159,9 @@ class ReleaseTests(unittest.TestCase):
             # §104：判别键常量、Attempt 标记属性与定时上界的纯函数用例（账本/CLI 行为模块在 Linux 夹具里，不进选择集）
             'test_bridge_markers',
             # §104.9 三：消息第二行与交接页脚的纯函数用例真跑（VM→Windows 的任务由 Windows 渲染第二行）
-            'test_bridge_action_line_portable'})
+            'test_bridge_action_line_portable',
+            # §105：adopt 的纯判定与 Windows 假内核 CLI 用例真跑，Linux CLI/账本/联邦夹具类按 POSIX-only 跳过
+            'test_bridge_adopt'})
         for name in ci.MODULES:self.assertTrue((ROOT/'tests'/f'{name}.py').is_file())
         native=(ROOT/'tests/test_bridge_windows_native.py').read_text()
         self.assertIn('if api.token(api.k.GetCurrentProcess()).elevated:',native)

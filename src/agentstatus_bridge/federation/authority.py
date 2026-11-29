@@ -610,7 +610,8 @@ def _accept_report(store: FederatedStore, ident: Identity, task: FedTask, attemp
         try:
             task, review = add_attempt(
                 store, ident, task, role="review", target=reviewer, body=_review_body(attempt, result),
-                refs=list(report.get("refs") or []), sender=first.sender, sender_class=first.sender_class,
+                refs=list(report.get("refs") or []), sender=origin_sender(task, first)[0],
+                sender_class=origin_sender(task, first)[1],
                 options={"allowShared": first.options.get("allowShared") is True or task.state.get("allowShared") is True},
                 now=now,
             )
@@ -798,6 +799,53 @@ def _suppress_local(store: FederatedStore, task: FedTask, attempt: FedAttempt, *
     store.update_attempt_columns(attempt.msg_id, delivery=delivery, evidence_no=evidence_no)
 
 
+def adopt_origin(store: FederatedStore, ident: Identity, task: FedTask, *, origin: TargetRef, actor: WireActor,
+                 forced: bool, now: int, origin_class: str | None = None) -> tuple[FedTask, int]:
+    """权威设备上接手发起方（DESIGN §105.3）：改 state 里的 origin 与 originActor，revision 加一并把新 checkpoint
+    发给远端成员（镜像只认更高 revision，同 revision 内容不同会报 idempotency_conflict），记 fed 事件 origin_adopted。
+
+    还在本机排队（投递 pending、原生作业 prepared）、发给原发起方的通知同一事务改投新发起方；结束回执、补充与告知
+    不动（与本机账本同口径）。线上不加字段。返回 (任务, 改投条数)。调用方负责资格判定；origin 须经 directory.bind_local
+    生成（投递按它的 endpointId 取 binding）。
+    """
+    with store.transaction():
+        current = store.get_task(task.authority_device, task.task_id) or task
+        if not current.is_authority:
+            raise StoreError("federation_not_authority")
+        if current.finished:
+            raise StoreError("task_finished")
+        previous = current.origin()
+        moved = 0
+        for attempt in store.attempts(current.authority_device, current.task_id):
+            if (previous is None or attempt.role != "notice" or attempt.is_closure or attempt.is_note or attempt.is_fyi
+                    or attempt.target_device != ident.device_id or not _same_session(attempt.target, previous)
+                    or attempt.delivery.get("state", "pending") != "pending"):
+                continue
+            native = store.native(attempt.msg_id)
+            if native is None or native["state"] != "prepared":
+                continue  # 已领取（intent 之后）的作业不改投：投递设备可能正在外调
+            store.update_attempt_columns(attempt.msg_id, target=origin)
+            moved += 1
+        # originClass 只在权威端 state 里（checkpoint 按显式字段构造，不上线）：之后新建的工作尝试以它发出（§105.11 F6）
+        current = _bump(store, current, now=now, origin=origin.to_dict(), originActor=actor.to_dict(),
+                        originClass=origin_class)
+        store.add_event(current.authority_device, current.task_id, "origin_adopted", now=now, detail={
+            "from": text_id_token(previous.remote.provider, previous.remote.native_id) if previous is not None else None,
+            "to": text_id_token(origin.remote.provider, origin.remote.native_id), "forced": forced,
+            "retargeted": moved})
+        send_task_state(store, ident, current, now=now)
+    return current, moved
+
+
+def origin_sender(task: FedTask, first: FedAttempt) -> tuple[WireActor | None, str]:
+    """新建的工作尝试（返工、重发、自动排的复核）以谁的名义发出（§105.11 F6，与本机 model.origin_sender 同口径）：
+    接手过发起方就用当前的 originActor 与接手时记下的类别，否则沿用首条交接。"""
+    if "originClass" in task.state and isinstance(task.state.get("originActor"), dict):
+        recorded = task.state.get("originClass")
+        return WireActor.from_dict(task.state["originActor"]), recorded if isinstance(recorded, str) else "unknown"
+    return first.sender, first.sender_class
+
+
 def set_paused(store: FederatedStore, ident: Identity, task: FedTask, *, paused: bool, now: int) -> FedTask:
     with store.transaction():
         current = store.get_task(task.authority_device, task.task_id) or task
@@ -904,8 +952,9 @@ def retry_task(store: FederatedStore, ident: Identity, task: FedTask, *, force: 
         reset = _bump(store, current_task, now=now, control="active", verdict=None)
         updated, attempt = add_attempt(
             store, ident, reset, role=role, target=target, body=body,
-            refs=refs, sender=first.sender,
-            sender_class=first.sender_class, options={"allowShared": allow_shared}, now=now, event="retry")
+            refs=refs, sender=origin_sender(current_task, first)[0],
+            sender_class=origin_sender(current_task, first)[1], options={"allowShared": allow_shared}, now=now,
+            event="retry")
         # 新尝试的信封已带最新 checkpoint；其余远端成员另发一次 task_state，让 B 上的旧作业按新序号抑制
         others = [device for device in members(updated, store.attempts(task.authority_device, task.task_id))
                   if device != attempt.target_device]

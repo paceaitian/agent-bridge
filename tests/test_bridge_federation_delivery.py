@@ -1256,7 +1256,18 @@ class AutoRetryFederationTests(DeliveryTestCase):
     """B 侧发送前瞬时失败自动重试一次（DESIGN §103.1、§88.5 例外）：重排形状、不回传中间失败、到期驱动、只一次。"""
 
     DEADLINE = DeliveryOutcome(Delivery.FAILED, "codex_deadline_before_send",
-                               detail={"preSendStage": "loaded", "preSendError": "_Timeout", "codexVersion": "0.171.0"})
+                               detail={"preSendStage": "loaded", "preSendError": "_Timeout", "preSendCause": "TimeoutError",
+                                       "preSendWinerror": 258, "codexVersion": "0.171.0"})
+    # §105.10：证据回传 A 的诊断键恰好是这几个闭集键；异常类别、起因、winerror 与版本只留在 B 本机
+    RETRIED = {"autoRetried": True, "firstReason": "codex_deadline_before_send", "firstPreSendStage": "loaded"}
+
+    def sent_evidence(self) -> list[dict[str, Any]]:
+        return [json.loads(item["envelope_json"])["data"]["evidence"] for item in self.b.store.outbox()
+                if json.loads(item["envelope_json"])["kind"] == "delivery_status"]
+
+    def authority_rows(self, msg_id: str) -> list[dict[str, Any]]:
+        """A 原样存下的证据行（旧 A 也是原样存）：写方闭集要在这里看得到。"""
+        return self.a.store.evidence(msg_id)
 
     def run_b(self, outcomes: list[DeliveryOutcome], calls: list[int] | None = None) -> tuple[FederationDispatcher,
                                                                                              RecordingTransport]:
@@ -1288,7 +1299,8 @@ class AutoRetryFederationTests(DeliveryTestCase):
                          ("prepared", None, None, None))
         self.assertEqual(json.loads(native["result_json"]),
                          {"autoRetry": {"due": self.clock.now + 60_000, "first": "codex_deadline_before_send",
-                                        "detail": {"preSendStage": "loaded", "preSendError": "_Timeout"}}})
+                                        "detail": {"preSendStage": "loaded", "preSendError": "_Timeout",
+                                                   "preSendCause": "TimeoutError", "preSendWinerror": 258}}})
         self.assertEqual(self.b.store.inbox_item(first.msg_id)["apply_state"], "ready")  # type: ignore[index]
         self.assertEqual(db_state(self.b, first.msg_id), ("prepared", "pending"))
         self.assertNotIn("delivery_status", self.evidence_kinds())  # 重试用尽前不回传 failed
@@ -1313,14 +1325,15 @@ class AutoRetryFederationTests(DeliveryTestCase):
         self.assertEqual((native["state"], result["autoRetried"], result["firstReason"]),
                          ("finished", True, "codex_deadline_before_send"))
         self.assertEqual((result["firstPreSendStage"], result["firstPreSendError"]), ("loaded", "_Timeout"))
-        # 证据形状不变：没有 autoRetried/firstReason/preSend* 之类新键
-        sent = [json.loads(item["envelope_json"])["data"]["evidence"] for item in self.b.store.outbox()
-                if json.loads(item["envelope_json"])["kind"] == "delivery_status"]
+        # §105.10：证据另带闭集诊断（是否重试过、首次原因与阶段）；首次的异常类别、起因、winerror 不出 B
+        sent = self.sent_evidence()
         self.assertEqual(len(sent), 1)
         self.assertLessEqual(set(sent[0]), {"state", "reason", "at", "detail"})
+        self.assertEqual(sent[0]["detail"], self.RETRIED)
         pump(self.b, self.a, now=self.clock.now)
         evidence = self.a.store.attempt_by_msg(first.msg_id).delivery  # type: ignore[union-attr]
         self.assertEqual(evidence["state"], "queued")
+        self.assertEqual([row.get("detail") for row in self.authority_rows(first.msg_id)], [self.RETRIED])
 
     def test_authority_refuses_a_note_while_the_remote_work_awaits_retry(self) -> None:
         # §103.8 修 4 只改本机 Dispatcher 的前提：B 等自动重试时不回传证据，A 看到的工作尝试一直是 pending，
@@ -1363,10 +1376,11 @@ class AutoRetryFederationTests(DeliveryTestCase):
                          ("finished", "target_gone", True, "codex_deadline_before_send"))
         self.assertEqual((result.get("firstPreSendStage"), result.get("firstPreSendError")), ("loaded", "_Timeout"))
         self.assertEqual(len(transport.calls), 1)
-        sent = [json.loads(item["envelope_json"])["data"]["evidence"] for item in self.b.store.outbox()
-                if json.loads(item["envelope_json"])["kind"] == "delivery_status"]
+        # 第二条写入路径（intent 之前就失败）同样只回传闭集诊断，没有最终阶段（从未外调）
+        sent = self.sent_evidence()
         self.assertEqual(len(sent), 1)
         self.assertLessEqual(set(sent[0]), {"state", "reason", "at", "detail"})
+        self.assertEqual((sent[0]["reason"], sent[0]["detail"]), ("target_gone", self.RETRIED))
 
     def test_second_failure_is_final_and_reported_once(self) -> None:
         _task, first = self.create()
@@ -1383,13 +1397,19 @@ class AutoRetryFederationTests(DeliveryTestCase):
         result = json.loads(native["result_json"])
         self.assertEqual((native["state"], result["delivery"], result["firstReason"]), ("finished", "failed",
                                                                                          "codex_deadline_before_send"))
-        # 写前诊断只留在 B 本机 result_json
+        # 写前诊断的全集只留在 B 本机 result_json；证据只带阶段（§105.10），异常类别、起因、winerror 不出 B
         self.assertEqual((result["preSendStage"], result["preSendError"]), ("loaded", "_Timeout"))
         self.assertEqual(self.evidence_kinds().count("delivery_status"), 1)
+        [sent] = self.sent_evidence()
+        self.assertEqual(sent["detail"], {**self.RETRIED, "preSendStage": "loaded"})
         pump(self.b, self.a, now=self.clock.now)
         evidence = self.a.store.attempt_by_msg(first.msg_id).delivery  # type: ignore[union-attr]
         self.assertEqual((evidence["state"], evidence["reason"]), ("failed", "codex_deadline_before_send"))
-        self.assertNotIn("preSendStage", json.dumps(evidence))
+        self.assertNotIn("preSendStage", json.dumps(evidence))  # 投递列只抄 state/reason/at/consumption
+        [row] = self.authority_rows(first.msg_id)
+        self.assertEqual(row["detail"], {**self.RETRIED, "preSendStage": "loaded"})
+        self.assertNotIn("preSendError", json.dumps(row))
+        self.assertNotIn("Winerror", json.dumps(row))
 
     def test_unknown_and_permanent_failures_are_reported_at_once(self) -> None:
         for outcome in (DeliveryOutcome(Delivery.UNKNOWN, "codex_deadline_before_send"),

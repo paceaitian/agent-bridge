@@ -1346,6 +1346,7 @@ def _codex_daemon_caller(
             provider=Provider.CODEX, native_id=thread, pid=daemon.pid, start_ticks=daemon.start_ticks, pane=None
         ),
         threads=(thread,),
+        generation_source="daemon",  # 调用方代际取自 app-server，不能判同进程换会话（§105.11 F4）
     )
     return Caller(own, daemon, "daemon", agent_env)
 

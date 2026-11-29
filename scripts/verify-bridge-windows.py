@@ -42,7 +42,8 @@ MODULES = ('test_bridge_windows', 'test_bridge_windows_streams',
            'test_bridge_note', 'test_bridge_codex_steer', 'test_bridge_fyi',
            'test_bridge_worker_lock', 'test_bridge_claude_titles',
            'test_bridge_markers',
-           'test_bridge_action_line_portable')
+           'test_bridge_action_line_portable',
+           'test_bridge_adopt')
 # Only these skips may appear; any other skip means a module silently did not qualify.
 NATIVE_PREFIX = 'test_bridge_windows_native.'
 POSIX_ONLY = "POSIX-only:"

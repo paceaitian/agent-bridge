@@ -274,7 +274,10 @@ class StateRootFollowsTests(FedCliCase):
         copied = self.root / "vm-copy"
         shutil.copytree(self.states["vm"], copied)
         self.states["vm"] = copied
-        with patch.object(FederatedStore, "open_readonly", wraps=FederatedStore.open_readonly) as readonly:
+        # 只数 status 本身的联邦查询：命令前后的摘要刷新另有口径（§105.11 F11 起摘要也只读打开联邦库，
+        # 原先是可写打开、本来就不在这个计数里），这里把它挡在计数之外，保持原测量范围
+        with patch.object(cli, "_refresh_summary", return_value=None), \
+                patch.object(FederatedStore, "open_readonly", wraps=FederatedStore.open_readonly) as readonly:
             code, out, err = self.run_on("vm", "status", old)
             self.assertEqual(code, 0, err)
             self.assertNotIn("后续任务", out)
