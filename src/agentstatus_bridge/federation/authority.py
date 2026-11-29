@@ -13,12 +13,17 @@ from typing import Any
 
 from ..closure import ACCEPTED, CLOSED, closure_body
 from ..ids import new_id, short
-from ..labels import next_step, review_capacity_hint
+from ..envelope import ADOPT_REJECTED_TEXTS
+from ..labels import ADOPT_REJECTED_STEPS, next_step, reason_text, review_capacity_hint, shown_reason
 from ..native_names import remote_display, text_id_token
 from ..model import (
+    ADOPT_REJECTED_OPTION,
+    ADOPT_REPORT_KIND,
+    ADOPTED_FROM_OPTION,
     DEFER_OPTION,
     EXPECT_OPTION,
     MAY_HAVE_ARRIVED,
+    PHASE_LABELS,
     RECEIPT_OF_OPTION,
     Attempt,
     Delivery,
@@ -29,11 +34,12 @@ from ..model import (
     Verdict,
     Work,
     defer_time,
+    describe,
 )
-from ..reports import REPORT_LABELS, ask_lines, receipt_kind, retry_inherits_first, retry_is_rework
+from ..reports import ask_lines, receipt_head, receipt_kind, retry_inherits_first, retry_is_rework, work_attempt_number
 from ..store import CAPACITY_CODES, MAX_ACTIVE_TASKS, MAX_BODY_BYTES, MAX_PENDING_ATTEMPTS, StoreError, attempt_limit
 from . import attachments, envelopes
-from .codec import SENDER_CLASSES, is_slug
+from .codec import SENDER_CLASSES, CodecError, is_slug
 from .fedstore import LOCAL_NOTICE_KIND, FederatedStore, FedAttempt, FedTask, dump, notice_options
 from .refs import AttemptDefinition, Checkpoint, RemoteEndpointRef, TargetRef, WireActor
 from .views import TERMINAL_REPORTS, fold_report, initial_work, model_attempt, model_attempts, model_task
@@ -48,8 +54,16 @@ NOTIFYING_REPORTS = frozenset(TERMINAL_REPORTS | {ReportKind.BLOCKED})
 DECISION_REASONS = frozenset(
     {"task_finished", "stale_attempt", "attempt_not_found", "attempt_not_reportable", "report_kind_mismatch",
      "reporter_mismatch", "target_no_inbox", "authority_mismatch", "report_sequence_conflict",
-     "result_already_submitted", "verdict_requires_review", "review_requires_verdict"}
+     "result_already_submitted", "verdict_requires_review", "review_requires_verdict",
+     # 接手请求（§106.4）：当前工作不是可改派的交接；开新尝试撞容量（capacity_*，设计只列了前者，记为偏离）
+     "adopt_not_reassignable", "capacity_attempts", "capacity_pending"}
 )
+# 接手请求被拒时给请求会话发告知的原因（§106.4）：其余（认不出要接手的会话、不在请求方设备上、没有收件通道）
+# 没有可告知的会话，只回裁决
+ADOPT_REJECT_REASONS = frozenset({"stale_attempt", "task_finished", "adopt_not_reassignable", "target_no_inbox",
+                                  "capacity_attempts", "capacity_pending"})
+# 可改派的交接：工作仍开着（与 adopt.adoptable_work、todo「待你汇报」同口径）
+_ADOPT_OPEN_WORK = frozenset({Work.AWAITING_ACK.value, Work.ACKNOWLEDGED.value, Work.IN_PROGRESS.value})
 # 有收件通道的 provider（Grok 只读，§45.34）
 INBOX_PROVIDERS = frozenset({Provider.CODEX, Provider.CLAUDE})
 
@@ -194,7 +208,7 @@ def _queue(store: FederatedStore, ident: Identity, task: FedTask, attempt: FedAt
     data = envelopes.checkpoint_data(checkpoint, **(extra_data or {}))
     data["options"] = {key: value for key, value in attempt.options.items()
                        if key in ("noticeKind", "closure", "allowShared", "reminderToken", "coversWorkMessageIds",
-                                  "forSeq")}
+                                  "forSeq", ADOPT_REJECTED_OPTION)}
     if isinstance(attempt.options.get(LOCAL_NOTICE_KIND), str):
         data["options"]["noticeKind"] = attempt.options[LOCAL_NOTICE_KIND]  # 本机键映射回线上键（§95.5.5）
     envelope, digest = envelopes.build(
@@ -545,6 +559,11 @@ def apply_report(store: FederatedStore, ident: Identity, report: dict[str, Any],
             _send_decision(store, ident, task, report, reporter_device=reporter_device, decision="superseded",
                            reason=None, now=now)
             return Decision("superseded", None, task.revision)
+        if report.get("kind") == ADOPT_REPORT_KIND:
+            # 接手请求（§106.4）：汇报方核验与高水位去重之后、一般的结束/陈旧判定之前分支，被拒时要能叫醒请求会话；
+            # 不进 _accept_report：不给发起方发结果回执，也不改这次尝试的工作状态
+            return _apply_adopt_request(store, ident, task, attempts, attempt, report, reporter_device=reporter_device,
+                                        report_no=report_no, now=now, command=command)
         if task.finished:
             return _reject(store, ident, task, report, reporter_device=reporter_device, reason="task_finished", now=now)
         if task.current_work_seq != attempt.seq or attempt.superseded:
@@ -633,7 +652,6 @@ def _accept_report(store: FederatedStore, ident: Identity, task: FedTask, attemp
             next_text = step.text if step else None
             if "review" in decision.skipped:
                 next_text = review_capacity_hint(decision.skipped["review"])
-            title = f"「{task.title}」" if task.title else ""
             # 执行方标识按结构化身份生成（完整 ID），不照抄对端信封里的 wireToken：W3.9 对端仍发友好名（附注 P3-4）；
             # ID 来自远端，非 UUID 形状时与文字行同一套转义（§101.1）
             label = (text_id_token(reporter_actor.provider, reporter_actor.native_id) if reporter_actor
@@ -642,7 +660,11 @@ def _accept_report(store: FederatedStore, ident: Identity, task: FedTask, attemp
                 # 提问回执（§104.9 五）：问题原文在首行，不再作为「结论」重复
                 lines = [*ask_lines(str(result["note"]), label), *_describe_result({**result, "note": ""})]
             else:
-                lines = [f"你发起的任务{title}{REPORT_LABELS[kind]}（{label}）。", *_describe_result(result)]
+                # 首行带尝试序号与用时（§106.3，与本机共用 receipt_head）：两个时刻都是发起设备的钟，含传输时间
+                work_seqs = (item.seq for item in attempts if item.role != "notice")
+                lines = [receipt_head(task.title, kind, label, attempt_no=work_attempt_number(work_seqs, attempt.seq),
+                                      elapsed=(now - _started_at(attempt)) / 1000.0),
+                         *_describe_result(result)]
             if next_text:
                 lines.append(f"下一步：{next_text}")
             try:
@@ -665,6 +687,17 @@ def _accept_report(store: FederatedStore, ident: Identity, task: FedTask, attemp
     decision.revision = task.revision
     _send_decision(store, ident, task, report, reporter_device=reporter_device, decision="accepted", reason=None, now=now)
     return decision
+
+
+def _started_at(attempt: FedAttempt) -> int:
+    """结果回执用时的起点（毫秒，发起设备的钟，§106.3）：发起设备建立这次尝试的时刻；`send --after` 的尝试从定时到点
+    算（createdAt 记的是下令时刻，到点前不交出；发起设备上可得的最早交出时刻就是定时时刻）。"""
+    created = attempt.authority_state.get("createdAt")
+    start = created if isinstance(created, int) and not isinstance(created, bool) else 0
+    due = attempt.options.get(DEFER_OPTION)
+    if isinstance(due, int | float) and not isinstance(due, bool):
+        start = max(start, int(float(due) * 1000))
+    return start
 
 
 class _Rollback(Exception):
@@ -846,6 +879,188 @@ def origin_sender(task: FedTask, first: FedAttempt) -> tuple[WireActor | None, s
     return first.sender, first.sender_class
 
 
+# ---- 跨设备接手执行方（DESIGN §106.4） ----
+
+# 新尝试正文前加的那一句（再次接手时按它认出并去掉，不叠加）
+ADOPT_BODY_HEAD = "执行设备上的新会话接手（原执行方 "
+
+
+def adopt_head(previous: str, *, forced: bool) -> str:
+    """新尝试正文前的一句：谁接手、原执行方的状态，然后是原任务正文（不用返工措辞）。"""
+    state = "仍在线，按 --force 强接" if forced else "已不在"
+    return f"{ADOPT_BODY_HEAD}{previous} {state}）：以下是原任务正文，照常完成后按末尾命令汇报。"
+
+
+def _adopted_base_body(work: FedAttempt) -> str:
+    """被接手那次的正文去掉上一次接手加的那一句：只认权威端自己记的 adoptedFrom.prefixed，不按文字猜。"""
+    recorded = work.options.get(ADOPTED_FROM_OPTION)
+    if isinstance(recorded, dict) and recorded.get("prefixed") is True and work.body.startswith(ADOPT_BODY_HEAD):  # pyright: ignore[reportUnknownMemberType]
+        head, separator, rest = work.body.partition("\n\n")
+        if separator and "\n" not in head:
+            return rest
+    return work.body
+
+
+@dataclass
+class AdoptOutcome:
+    """接手执行方的结果：任务、新开的第 N+1 次尝试，以及被接手的那一次。"""
+
+    task: FedTask
+    attempt: FedAttempt
+    previous: FedAttempt
+
+
+def adopt_executor(store: FederatedStore, ident: Identity, task: FedTask, *, attempt_seq: int, to: TargetRef,
+                   forced: bool, now: int, report_high: int | None = None) -> AdoptOutcome:
+    """权威端改派给接手会话（§106.4）：执行设备的接手请求（apply_report 的 adopt 分支）与发起设备本机执行方的
+    `ab adopt --as executor` 共用。
+
+    重核：任务未结束；第 attempt_seq 次仍是当前工作且未被替代（否则 stale_attempt）；是交接、工作仍开着、新目标与原
+    执行方在同一台设备且不是同一会话（否则 adopt_not_reassignable）；新目标能收件（target_no_inbox）。然后复用 retry 的
+    内部路径：作废所补的就是这次的补充（远端标 superseded、本机抑制），`add_attempt` 开第 N+1 次交接（正文=原正文前加
+    一句、附件同原尝试、options 记 adoptedFrom、事件 executor_adopted_remote），其余成员另发 task_state。不改发起方、
+    不通知发起方、不动暂停状态。report_high 是接手请求的 reportNo：在新 revision 之前写进被接手那次，使所有成员拿到的
+    同一 revision 的 checkpoint 内容一致。
+
+    全部写入在一个（嵌套时为 SAVEPOINT 的）事务里：任何一步失败都整体撤回，StoreError 的码由调用方落成裁决。
+    """
+    with store.transaction():
+        current = store.get_task(task.authority_device, task.task_id)
+        if current is None or not current.is_authority:
+            raise StoreError("task_not_found")
+        if current.finished:
+            raise StoreError("task_finished")
+        attempts = store.attempts(current.authority_device, current.task_id)
+        work = next((item for item in attempts if item.seq == attempt_seq and item.role != "notice"), None)
+        if work is None or current.current_work_seq != attempt_seq or work.superseded:
+            raise StoreError("stale_attempt")
+        if (work.role != "handoff" or work.effective_work.get("work") not in _ADOPT_OPEN_WORK
+                or to.remote.device_id != work.target_device or _same_session(to, work.target)):
+            raise StoreError("adopt_not_reassignable")
+        if not can_notify(to):
+            raise StoreError("target_no_inbox")
+        base = _adopted_base_body(work)
+        if len(base.encode("utf-8")) > MAX_BODY_BYTES:
+            raise StoreError("adopt_not_reassignable")  # 原正文本身超限（本机目标的返工正文不经信封校验）：开不出新尝试
+        previous = text_id_token(work.target.remote.provider, work.target.remote.native_id)
+        body = f"{adopt_head(previous, forced=forced)}\n\n{base}"
+        prefixed = len(body.encode("utf-8")) <= MAX_BODY_BYTES
+        if not prefixed:
+            body = base  # 加上那一句就超过正文上限：照发原正文，接手方从 adopt 的输出已知道是接手
+        if report_high is not None:
+            store.update_attempt_columns(work.msg_id, authority_state=dict(work.authority_state, reportHigh=report_high))
+        for stale in attempts:
+            if not stale.is_note or stale.options.get("forSeq") != work.seq:
+                continue
+            if stale.target_device == ident.device_id:
+                _suppress_local(store, current, stale, reason="stale_attempt", now=now)
+            elif _awaiting_remote_evidence(stale) and not stale.superseded:
+                # 与 retry 同口径：B 还没回报投递结果的补充标 superseded，随新 checkpoint 按 stale_attempt 抑制
+                store.update_attempt_columns(stale.msg_id, authority_state=dict(stale.authority_state, superseded=True))
+        first = next((item for item in attempts if item.role != "notice"), work)
+        sender, sender_class = origin_sender(current, first)
+        allow_shared = work.options.get("allowShared") is True or current.state.get("allowShared") is True
+        to_token = text_id_token(to.remote.provider, to.remote.native_id)
+        updated, attempt = add_attempt(
+            store, ident, current, role="handoff", target=to, body=body, refs=list(work.refs), sender=sender,
+            sender_class=sender_class,
+            options={"allowShared": allow_shared,
+                     ADOPTED_FROM_OPTION: {"seq": work.seq, "from": previous, "forced": forced, "prefixed": prefixed}},
+            now=now, event="executor_adopted_remote", event_detail={"from": previous, "to": to_token, "forced": forced})
+        others = [device for device in members(updated, store.attempts(updated.authority_device, updated.task_id))
+                  if device != attempt.target_device]
+        send_task_state(store, ident, updated, now=now, devices=others)
+    return AdoptOutcome(updated, attempt, work)
+
+
+def _adopt_target(report: dict[str, Any]) -> tuple[TargetRef | None, bool]:
+    """接手请求的可选键 adopt：{to: RemoteEndpointRef 字典, forced: bool}；认不出 to 时为 None。"""
+    raw = report.get("adopt")
+    if not isinstance(raw, dict):
+        return None, False
+    forced = raw.get("forced") is True  # pyright: ignore[reportUnknownMemberType]
+    try:
+        return TargetRef(remote=RemoteEndpointRef.from_dict(raw.get("to"))), forced  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
+    except CodecError:
+        return None, forced
+
+
+def _adoption_answered(task: FedTask, attempts: list[FedAttempt], seq: int, to: TargetRef) -> bool:
+    """同一请求会话对第 seq 次的重复请求（采纳后又到一份新 operation）：当前工作正是为它开的那次。"""
+    current = next((item for item in attempts if item.seq == task.current_work_seq and item.role != "notice"), None)
+    recorded = current.options.get(ADOPTED_FROM_OPTION) if current is not None else None
+    return (current is not None and not task.finished and isinstance(recorded, dict)
+            and recorded.get("seq") == seq and _same_session(current.target, to))  # pyright: ignore[reportUnknownMemberType]
+
+
+def _apply_adopt_request(store: FederatedStore, ident: Identity, task: FedTask, attempts: list[FedAttempt],
+                         attempt: FedAttempt, report: dict[str, Any], *, reporter_device: str, report_no: int,
+                         now: int, command: str) -> Decision:
+    """裁决一条接手请求（§106.4）：采纳就开第 N+1 次交接；确定的拒绝一律落成裁决（不从 apply_report 抛出去），
+    能告知时另给请求会话发一条告知叫醒它。"""
+    to, forced = _adopt_target(report)
+    if to is None or to.remote.device_id != reporter_device:
+        # 认不出要接手的会话，或它不在请求方设备上：没有可告知的会话，只回裁决
+        return _reject(store, ident, task, report, reporter_device=reporter_device, reason="adopt_not_reassignable",
+                       now=now)
+    if _adoption_answered(task, attempts, attempt.seq, to):
+        # 重复请求：已经为同一会话开过新尝试，按已采纳回答，不再开、不发拒绝告知
+        store.add_decision(reporter_device=reporter_device, report_operation_id=report["operationId"],
+                           authority_revision=task.revision, decision="accepted", reason=None)
+        _send_decision(store, ident, task, report, reporter_device=reporter_device, decision="accepted", reason=None,
+                       now=now)
+        return Decision("accepted", None, task.revision)
+    try:
+        outcome = adopt_executor(store, ident, task, attempt_seq=attempt.seq, to=to, forced=forced, now=now,
+                                 report_high=report_no)
+    except StoreError as error:
+        if error.code not in ADOPT_REJECT_REASONS:
+            raise  # 锁忙/写满等暂时故障：整轮不提交，收件不 ACK，等重推再裁决
+        return _reject_adopt(store, ident, task, report, to=to, seq=attempt.seq, reason=error.code,
+                             reporter_device=reporter_device, now=now, command=command)
+    store.add_decision(reporter_device=reporter_device, report_operation_id=report["operationId"],
+                       authority_revision=outcome.task.revision, decision="accepted", reason=None)
+    _send_decision(store, ident, outcome.task, report, reporter_device=reporter_device, decision="accepted",
+                   reason=None, now=now)
+    return Decision("accepted", None, outcome.task.revision, followups=[outcome.attempt])
+
+
+def adopt_rejection_body(ident: Identity, task: FedTask, attempts: list[FedAttempt], *, seq: int, reason: str,
+                         command: str) -> str:
+    """接手请求被拒时发给请求会话的告知正文：哪一次、为什么（与第二行同一文案）、现状与下一步（命令带发起设备路由）。"""
+    ref = command_ref(ident, task.task_id)
+    view = describe(model_task(task), model_attempts(attempts))
+    why = ADOPT_REJECTED_TEXTS.get(reason, reason)
+    step = ADOPT_REJECTED_STEPS.get(reason, ADOPT_REJECTED_STEPS["adopt_not_reassignable"])
+    return "\n".join([
+        f"发起设备没有采纳你对第 {seq} 次尝试的接手请求（{why}）。",
+        f"现状：{PHASE_LABELS[view.phase]}（{reason_text(shown_reason(view), command=command)}）",
+        f"下一步：{step.format(command=command, ref=ref, seq=seq)}",
+    ])
+
+
+def _reject_adopt(store: FederatedStore, ident: Identity, task: FedTask, report: dict[str, Any], *, to: TargetRef,
+                  seq: int, reason: str, reporter_device: str, now: int, command: str) -> Decision:
+    """拒绝接手请求并叫醒请求会话：先排告知（notice，options.adoptRejected=原因；任务结束或暂停后照样投递），再写拒绝
+    裁决。请求会话没有收件通道时不排；告知撞容量只记事件，裁决照写。告知以桥的名义（sender 为空）、请求方自己的类别发出。"""
+    current = store.get_task(task.authority_device, task.task_id) or task
+    if can_notify(to):
+        body = adopt_rejection_body(ident, current, store.attempts(current.authority_device, current.task_id),
+                                    seq=seq, reason=reason, command=command)
+        try:
+            current, _notice = add_attempt(
+                store, ident, current, role="notice", target=to, body=body, refs=[], sender=None,
+                sender_class=str(report.get("reporterClass") or "unknown"),
+                options={ADOPT_REJECTED_OPTION: reason}, now=now,
+                event="adopt_rejection_created", event_detail={"reason": reason})
+        except StoreError as error:
+            if error.code not in CAPACITY_CODES:
+                raise
+            store.add_event(current.authority_device, current.task_id, "notification_skipped", now=now,
+                            attempt_seq=seq, detail={"reason": error.code, "route": "adopt"})
+    return _reject(store, ident, current, report, reporter_device=reporter_device, reason=reason, now=now)
+
+
 def set_paused(store: FederatedStore, ident: Identity, task: FedTask, *, paused: bool, now: int) -> FedTask:
     with store.transaction():
         current = store.get_task(task.authority_device, task.task_id) or task
@@ -972,8 +1187,13 @@ class FinishOutcome:
 
 
 def finish(store: FederatedStore, ident: Identity, task: FedTask, *, state: str, reason: str | None, decider: str,
-           sender: WireActor | None, sender_class: str, now: int, command: str = "ab") -> FinishOutcome:
-    """accept/close：终态与结束回执同一事务；远端未证明未投的工作由 B 决定投递或抑制结束回执（§88.4 P2-1）。"""
+           sender: WireActor | None, sender_class: str, now: int, command: str = "ab",
+           note: str | None = None) -> FinishOutcome:
+    """accept/close：终态与结束回执同一事务；远端未证明未投的工作由 B 决定投递或抑制结束回执（§88.4 P2-1）。
+
+    note 是验收结论（§106.1）：只在验收时记进本机 accepted 事件的 detail 并写进结束回执正文；不进 checkpoint
+    （closeReason 只有 64 字，语义也不同），镜像看不到。
+    """
     assert state in (ACCEPTED, CLOSED)
     with store.transaction():
         current = store.get_task(task.authority_device, task.task_id) or task
@@ -987,10 +1207,13 @@ def finish(store: FederatedStore, ident: Identity, task: FedTask, *, state: str,
             return FinishOutcome(current)
         changes: dict[str, Any] = {"acceptedAt": now} if state == ACCEPTED else {"closedAt": now, "closeReason": reason}
         current = _bump(store, current, now=now, **changes)
-        store.add_event(current.authority_device, current.task_id, state, now=now)
+        accept_note = note if state == ACCEPTED and note else None
+        store.add_event(current.authority_device, current.task_id, state, now=now,
+                        detail={"note": accept_note} if accept_note else None)
         attempts = store.attempts(current.authority_device, current.task_id)
         outcome = FinishOutcome(current)
-        body = closure_body(model_task(current), state, decider=decider, reason=reason, command=command)
+        body = closure_body(model_task(current), state, decider=decider, reason=reason, command=command,
+                            note=accept_note)
         origin = current.origin()
         planned: list[tuple[TargetRef, list[str], bool]] = []
         for role in ("handoff", "review"):

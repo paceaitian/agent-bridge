@@ -62,7 +62,7 @@ class HelperTests(unittest.TestCase):
     """闭集/形状判据与只转义不截断的路径写法。"""
 
     def test_closed_fields_keep_codes_and_mark_unknown_values(self) -> None:
-        self.assertEqual(commands.delivery_text("queued"), "queued")  # 合法值照旧英文码（测试与 ab.md 钉住）
+        self.assertEqual(commands.delivery_text("queued"), "queued")  # 合法值照旧英文码（测试与 docs/ab-reference.md 钉住）
         self.assertEqual(commands.delivery_text(FORGED), f"未知取值（{FORGED_ESCAPED}）")
         self.assertEqual(commands.delivery_text(None), "未知取值（None）")
         self.assertEqual(commands.report_kind_text("approve"), "approve")

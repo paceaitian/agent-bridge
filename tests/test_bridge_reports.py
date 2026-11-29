@@ -23,7 +23,9 @@ from agentstatus_bridge.model import (
     describe,
 )
 from agentstatus_bridge.platforms.linux.process import ProcessInfo
-from agentstatus_bridge.reports import ReportError, ReportInput, apply_report
+from agentstatus_bridge.labels import duration_text
+from agentstatus_bridge.model import DEFER_OPTION
+from agentstatus_bridge.reports import ReportError, ReportInput, apply_report, receipt_head
 from agentstatus_bridge.store import Store, StoreError
 from bridge_support import FakeProc, endpoint, ref
 
@@ -104,6 +106,87 @@ class ReportTests(unittest.TestCase):
         self.assertIn("原始要求：实现 X", review.body)
         self.assertEqual(review.refs[0]["sha256"], implemented.result["files"][0]["sha256"])  # type: ignore[index]
         self.assertEqual(review.sender_class, "bypass")
+
+    # ---- 结果回执首行带尝试序号与用时（DESIGN §106.3）----
+
+    def _receipt_head(self, outcome: object) -> str:
+        notices = [item for item in outcome.followups if item.role is Role.NOTICE]  # type: ignore[attr-defined]
+        self.assertEqual(len(notices), 1, notices)
+        return notices[0].body.splitlines()[0]
+
+    def test_receipt_head_carries_elapsed_time_and_later_attempt_numbers(self) -> None:
+        task, _ = self._task(flow=Flow.HANDOFF)
+        self.now = 1000.0 + 125
+        first = self._receipt_head(self._report(task.id, ReportKind.FAILED, agent_caller(IMPLEMENTER), note="做不了"))
+        self.assertTrue(first.startswith("你发起的任务「实现 X」无法完成（"), first)
+        self.assertTrue(first.endswith("）。用时 2 分钟。"), first)  # 第 1 次不写序号
+        # 返工是新尝试（中间隔着一条回执通知，序号按工作尝试计，不按 seq）
+        self.now = 5000.0
+        rework = self.store.add_attempt(task.id, role=Role.HANDOFF, target=IMPLEMENTER, body="返工", refs=[],
+                                        now=self.now, sender=ORIGIN, sender_class="bypass", event="retry")
+        self.assertEqual(rework.seq, 3)
+        self._mark_sent(rework.id, Delivery.QUEUED)
+        self.now = 5000.0 + 3 * 3600 + 5 * 60 + 59
+        second = self._receipt_head(self._report(task.id, ReportKind.RESULT, agent_caller(IMPLEMENTER)))
+        self.assertTrue(second.endswith("）。第 2 次尝试，用时 3 小时 5 分钟。"), second)
+
+    def test_review_verdict_receipt_counts_the_review_as_a_work_attempt(self) -> None:
+        task, _ = self._task()
+        self.now = 1100.0
+        outcome = self._report(task.id, ReportKind.RESULT, agent_caller(IMPLEMENTER), note="完成")
+        review = outcome.followups[0]
+        self._mark_sent(review.id, Delivery.DELIVERED)
+        self.now = 1100.0 + 30
+        head = self._receipt_head(self._report(task.id, ReportKind.APPROVE, agent_caller(REVIEWER)))
+        self.assertTrue(head.startswith("你发起的任务「实现 X」复核通过（") and head.endswith("）。第 2 次尝试，用时 不到 1 分钟。"),
+                        head)
+
+    def test_deferred_attempt_counts_from_its_first_send(self) -> None:
+        task, attempt = self.store.create_task(
+            title="实现 X", flow=Flow.HANDOFF, origin=ORIGIN, origin_class="bypass", reviewer=None, target=IMPLEMENTER,
+            body="原始要求：实现 X", refs=[], now=1000.0, attempt_options={DEFER_OPTION: 1600.0})
+        self.now = 1700.0  # worker 到点后才领取：sending 事件的时刻是起点，不是下令时刻 1000
+        self._mark_sent(attempt.id, Delivery.QUEUED)
+        self.now = 1700.0 + 61
+        head = self._receipt_head(self._report(task.id, ReportKind.RESULT, agent_caller(IMPLEMENTER)))
+        self.assertTrue(head.endswith("）。用时 1 分钟。"), head)
+
+    def test_auto_retry_counts_from_the_earliest_send(self) -> None:
+        # §106 审计 B15/N17：发送前瞬时失败自动重试一次会有两条 sending 事件，用时从最早那条算
+        task, attempt = self.store.create_task(
+            title="实现 X", flow=Flow.HANDOFF, origin=ORIGIN, origin_class="bypass", reviewer=None, target=IMPLEMENTER,
+            body="原始要求：实现 X", refs=[], now=1000.0, attempt_options={DEFER_OPTION: 1600.0})
+        self.now = 1700.0
+        self._mark_sent(attempt.id, Delivery.QUEUED)
+        self.store.add_event(task.id, "sending", now=1790.0, attempt_seq=attempt.seq)  # 自动重试的第二次领取
+        self.now = 1700.0 + 125
+        head = self._receipt_head(self._report(task.id, ReportKind.RESULT, agent_caller(IMPLEMENTER)))
+        self.assertTrue(head.endswith("）。用时 2 分钟。"), head)  # 从 1790 算只有 35 秒
+
+    def test_deferred_attempt_without_send_event_falls_back_to_the_due_time(self) -> None:
+        task, attempt = self.store.create_task(
+            title="实现 X", flow=Flow.HANDOFF, origin=ORIGIN, origin_class="bypass", reviewer=None, target=IMPLEMENTER,
+            body="原始要求：实现 X", refs=[], now=1000.0, attempt_options={DEFER_OPTION: 1600.0})
+        self.now = 1700.0
+        self._mark_sent(attempt.id, Delivery.QUEUED)
+        with self.store.transaction() as conn:  # 时间线上限挤掉了 sending 事件
+            conn.execute("DELETE FROM events WHERE task_id = ? AND kind = 'sending'", (task.id,))
+        self.now = 1600.0 + 161
+        head = self._receipt_head(self._report(task.id, ReportKind.RESULT, agent_caller(IMPLEMENTER)))
+        self.assertTrue(head.endswith("）。用时 2 分钟。"), head)
+
+    def test_duration_and_head_wording(self) -> None:
+        cases = {0: "不到 1 分钟", 59.9: "不到 1 分钟", 60: "1 分钟", 3599: "59 分钟", 3600: "1 小时 0 分钟",
+                 86399: "23 小时 59 分钟", 86400: "1 天 0 小时", 2 * 86400 + 5 * 3600 + 59 * 60: "2 天 5 小时",
+                 -30: "不到 1 分钟", float("nan"): "不到 1 分钟"}
+        for seconds, expected in cases.items():
+            with self.subTest(seconds=seconds):
+                self.assertEqual(duration_text(seconds), expected)
+        self.assertEqual(receipt_head("T", ReportKind.RESULT, "x"), "你发起的任务「T」已完成（x）。")
+        self.assertEqual(receipt_head("", ReportKind.BLOCKED, "x", attempt_no=1, elapsed=61),
+                         "你发起的任务受阻（x）。用时 1 分钟。")
+        self.assertEqual(receipt_head("T", ReportKind.CHANGES, "x", attempt_no=4, elapsed=0),
+                         "你发起的任务「T」复核要求修改（x）。第 4 次尝试，用时 不到 1 分钟。")
 
     def test_only_the_receiving_session_may_report(self) -> None:
         task, _ = self._task()

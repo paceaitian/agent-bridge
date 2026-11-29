@@ -191,6 +191,9 @@ class LocalDisplayTests(unittest.TestCase):
                     self.assertEqual((parsed.sender, parsed.device), (origin, 'testbox'))
                     notice = reports.notice_body(task, item, ReportKind.RESULT, {'note': 'OK'}, names=names)
                     self.assertEqual(notice, f'你发起的任务「合成任务」已完成（{receiver}）。\n结论：OK')
+                    timed = reports.notice_body(task, item, ReportKind.RESULT, {'note': 'OK'}, names=names,
+                                                attempt_no=2, elapsed=125)
+                    self.assertEqual(timed, f'你发起的任务「合成任务」已完成（{receiver}）。第 2 次尝试，用时 2 分钟。\n结论：OK')
                     review = reports.review_request_body(item, {'note': 'OK'}, names)
                     self.assertEqual(review,
                                      f'请复核 {receiver} 完成的这项工作。\n\n【结果】\n结论：OK\n\n【原始任务要求】\n合成正文')

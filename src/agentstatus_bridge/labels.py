@@ -319,6 +319,8 @@ REASON_TEXTS: dict[str, str] = {
     "authority_sync_required": "需要先与发起设备同步",
     "authority_mismatch": "报告指向的发起设备不符",
     "report_sequence_conflict": "报告序号冲突",
+    # 跨设备接手请求的拒绝原因（§106.4）：时间线与 reports 行的原因文字
+    "adopt_not_reassignable": "当前工作不是可改派的交接，接手请求未被采纳",
     "record_conflict": "联邦账本里已有冲突的记录（同一序号或 ID 内容不同）",
     "report_not_seen": "发起设备没收到这份汇报、传输已终结：可按当前资格重新汇报",
     "report_pending": "上一份终态汇报仍在本机等发起设备确认：确认或判定未收到之前不能再交终态汇报（--progress 照常可用）",
@@ -358,12 +360,14 @@ REASON_TEXTS: dict[str, str] = {
     "adopt_role_ambiguous": "发起方与执行方都可接手：用 --as origin 或 --as executor 指定接哪一个",
     # 静态文案不带可照抄的动作命令（§105.11 第二轮）：命令只由接收已核实状态的生成函数给出
     "adopt_nothing": "没有可接手的角色：本会话已是发起方或当前执行方，或任务没有可接的发起方、进行中的交接"
-                     "（复核方不接手；跨设备任务只能在发起设备上接发起方）",
+                     "（复核方不接手；跨设备任务的发起方只能在发起设备上接，执行方在执行设备上接）",
     "adopt_original_present": "原会话仍在线（或本轮发现不全、按在线处理）：确要接手请用 --as 指定角色并加 --force"
                               "（会记一条事件）；也可以先去原会话处理",
     "adopt_requires_inbox": "本会话没有收件通道（例如只读 provider），不能接执行方：补充、催促与结束回执都送不到；"
                             "要换执行方请发起方从 {command} peers 选能收件的会话改派",
-    "adopt_remote_executor_unsupported": "跨设备任务的执行方本轮不能接手：请发起方在发起设备上用 {command} status 查看现状后决定是否改派",
+    # §106.4 起只在发起设备是旧版本（执行设备上）或执行方在别的设备（发起设备上）时出现；具体说明由 CLI 按现状生成
+    "adopt_remote_executor_unsupported": "跨设备任务的执行方此时不能在这里接手（要在执行设备上接，且发起设备是新版本）："
+                                         "请发起方在发起设备上用 {command} status 查看现状后决定是否改派",
 }
 # adopt_nothing 的具体说明（DESIGN §105.3）：哪个角色、哪一条不满足；闭集码由 adopt.why_not 给出
 ADOPT_ROLE_LABELS = {"origin": "发起方", "executor": "执行方"}
@@ -416,7 +420,7 @@ def reminded_label(detail: object) -> str | None:
     if detail.get("immediate") is True:  # pyright: ignore[reportUnknownMemberType]
         return ORIGIN_NOTIFIED_UNDELIVERED_LABEL
     return None
-ADOPTED_EVENTS = frozenset({"origin_adopted", "executor_adopted"})
+ADOPTED_EVENTS = frozenset({"origin_adopted", "executor_adopted", "executor_adopted_remote"})
 
 
 def adopted_note(kind: str, detail: object) -> str | None:
@@ -474,6 +478,10 @@ FEDERATION_EVENT_LABELS: dict[str, str] = {
     "review_received": "收到复核请求",
     "notice_received": "收到通知",
     "report_rejected": "汇报未被发起设备采纳",
+    # §106.4 跨设备接手执行方：权威端开新尝试、拒绝时排告知；执行设备上提交请求（report_adopt_saved）
+    "executor_adopted_remote": "执行设备上的新会话接手执行方，已开新的一次交接",
+    "adopt_rejection_created": "接手请求未采纳，排队告知请求会话",
+    "report_adopt_saved": "已提交接手请求，等待发起设备确认",
     "report_accepted": "发起设备已采纳汇报",
     "report_superseded": "汇报已被更新的汇报取代",
     "report_not_seen": "发起设备没收到这份汇报",
@@ -506,6 +514,24 @@ def utc_offset(timestamp: float) -> str:
     minutes, extra = divmod(rest, 60)
     text = f"UTC{'-' if seconds < 0 else '+'}{hours:02d}:{minutes:02d}"
     return f"{text}:{extra:02d}" if extra else text
+
+
+def duration_text(seconds: float) -> str:
+    """结果回执里的用时（§106.3）：不到 1 分钟、N 分钟（60 分钟以内）、H 小时 M 分钟、D 天 H 小时（24 小时以上）。
+
+    向下取整；负值（两次取时之间本机时钟回拨）按 0 算。
+    """
+    whole = max(0, int(seconds)) if math.isfinite(seconds) else 0
+    minutes = whole // 60
+    if minutes < 1:
+        return "不到 1 分钟"
+    if minutes < 60:
+        return f"{minutes} 分钟"
+    hours, rest = divmod(minutes, 60)
+    if hours < 24:
+        return f"{hours} 小时 {rest} 分钟"
+    days, hours = divmod(hours, 24)
+    return f"{days} 天 {hours} 小时"
 
 
 def clock_text(timestamp: float) -> str:
@@ -581,6 +607,18 @@ def adopt_nothing_text(reasons: list[tuple[str, str, Attempt | None]], *, comman
                                             for role, code, attempt in reasons)
 
 
+# 接手请求被拒告知的「下一步：」（§106.4）：{command} 入口名、{ref} 带发起设备路由的任务引用、{seq} 被请求的尝试序号
+ADOPT_REJECTED_STEPS = {
+    "stale_attempt": "当前工作已不是第 {seq} 次尝试，不需要再接手；用 {command} status {ref} 查看现状",
+    "task_finished": "任务已结束，不需要再处理（详情 {command} status {ref}）",
+    "adopt_not_reassignable": "用 {command} status {ref} 查看现状；要不要换执行方由发起方决定",
+    "target_no_inbox": "本会话收不到消息，不能接执行方；请发起方从 {command} peers --all-devices 选能收件的会话改派",
+    "capacity_attempts": "不能再开新的尝试：请发起方处理（{command} status {ref} 查看现状）",
+    # 已知限制：capacity_pending 时排这条告知多半同样撞容量，排不进就只记 notification_skipped，这句话到不了请求会话
+    "capacity_pending": "稍后重新执行 {command} adopt {ref} --as executor",
+}
+
+
 # adopt_original_present 里原会话的在线状态（§105.11 F3）：确实在线与「发现不全、按在线处理」分开说
 ADOPT_PRESENT_STATES = {
     "live": "仍在线",
@@ -592,7 +630,7 @@ ADOPT_PRESENT_STATES = {
 # 原会话在线、但本会话照样强接不了的角色（§105.11 第二轮）：这时不给强接命令，只说原因
 ADOPT_BLOCKED_TEXTS = {
     "no_inbox": "本会话没有收件通道，不能接执行方",
-    "remote_executor": "跨设备任务的执行方本轮不能接手",
+    "remote_executor": "执行方在别的设备上，要由那台设备上的新会话接手",
 }
 
 

@@ -398,7 +398,7 @@ class LabelTests(unittest.TestCase):
             self.assertEqual(views._local_event_text(row)[1], "")  # pyright: ignore[reportPrivateUsage]
 
     def test_nudge_footer_counts_per_executor(self) -> None:
-        # §105.11 第二轮 P3-R1：接手后另催一次（F7），页脚不再说「每次尝试只发一次」，与 ab.md 统一
+        # §105.11 第二轮 P3-R1：接手后另催一次（F7），页脚不再说「每次尝试只发一次」，与 docs/ab-reference.md 统一
         from agentstatus_bridge.nudges import nudge_body
         for work in (make_attempt(), make_attempt(role=Role.REVIEW)):
             text = nudge_body(make_task(), work, command="ab")
@@ -1167,7 +1167,8 @@ class FedAdoptTests(federation_cli.FedCliCase):
 class FedAfterEvidenceTests(federation_cli.FedCliCase):
     """§105.11 F13（Opus P3-5）：A 已收到 B 的投递证据之后（远端执行方成了结构上可接的候选）再接手。
 
-    钉住三个防御条件：远端执行方按在线处理（接手与 --orphaned 两处）、选中执行方时一律报 unsupported。"""
+    钉住三个防御条件：远端执行方按在线处理（接手与 --orphaned 两处）、选中远端执行方时报 unsupported（§106.4 起
+    发起设备本机的执行方可以接，见 test_absent_authority_local_executor_is_adopted_with_a_new_attempt）。"""
 
     def evidenced_task(self) -> str:
         task_id = self.delivered_task()
@@ -1198,7 +1199,7 @@ class FedAfterEvidenceTests(federation_cli.FedCliCase):
         self.assertEqual(code, 3, (out, err))
         self.assertEqual(json.loads(out).get("code"), "adopt_remote_executor_unsupported")
 
-    def test_absent_authority_local_executor_without_as_is_unsupported(self) -> None:
+    def test_absent_authority_local_executor_is_adopted_with_a_new_attempt(self) -> None:
         from agentstatus_bridge.federation.delivery import FederationDispatcher
         from agentstatus_bridge.federation.relay import RelayPaths
         from bridge_support import RecordingTransport
@@ -1217,13 +1218,48 @@ class FedAfterEvidenceTests(federation_cli.FedCliCase):
                                  discover=lambda: [federation_cli.LOCAL_REVIEW], transports={Provider.CODEX: transport},
                                  reply_address=None, command="ab").run_once()
         self.assertEqual(len(transport.calls), 1)
-        # 本机执行方退出了，换了个新会话；发起方仍在。不写 --as：结构上只有执行方可接，仍报 unsupported（本机形式）
+        # 本机执行方退出了，换了个新会话；发起方仍在。不写 --as：结构上只有执行方可接（§106.4 第 3 条）：同一个权威端
+        # 改派函数直接开第 4 次交接给新会话，原发起方不变、不通知发起方
         fresh = endpoint(replace(federation_cli.LOCAL_REVIEW.ref, native_id="review-thread-2"), name="review2")
         self.endpoints["vm"] = [federation_cli.ORIGIN, fresh]
         code, out, err = self.run_on("vm", "adopt", task_id, "--json", caller=federation_cli.as_agent(fresh))
-        self.assertEqual(code, 3, (out, err))
-        self.assertEqual(json.loads(out).get("code"), "adopt_remote_executor_unsupported")
-        self.assertIn(f"--force --to codex@id:review-thread-2", json.loads(out).get("reasonText"))
+        self.assertIn(code, (0, 6), (out, err))
+        document = json.loads(out)
+        self.assertEqual(document["adopted"], {"role": "executor", "from": "codex@id:019a0000-1111-7222-8333-44445555aaaa",
+                                               "forced": False, "attempt": 4, "previousAttempt": 3})
+        with self.store("vm") as store:
+            task = store.get_task(federation_cli.DEV_A, task_id)
+            attempts = store.attempts(federation_cli.DEV_A, task_id)
+            events = [item for item in store.events(federation_cli.DEV_A, task_id)
+                      if item["kind"] == "executor_adopted_remote"]
+        assert task is not None
+        new = attempts[-1]
+        self.assertEqual((task.current_work_seq, new.seq, new.role), (4, 4, "handoff"))
+        self.assertTrue(new.target.local is not None and new.target.local.same_session(fresh.ref))
+        self.assertTrue(new.body.startswith("执行设备上的新会话接手（原执行方 codex@id:019a0000-1111-7222-8333-44445555aaaa 已不在）"))
+        self.assertTrue(new.body.endswith(attempts[2].body))
+        self.assertEqual(new.options["adoptedFrom"]["seq"], 3)
+        self.assertTrue(task.origin().local.same_session(federation_cli.ORIGIN.ref))  # type: ignore[union-attr]
+        self.assertEqual(events[0]["detail"], {"from": "codex@id:019a0000-1111-7222-8333-44445555aaaa",
+                                               "to": "codex@id:review-thread-2", "forced": False})
+        self.assertFalse([item for item in attempts if item.role == "notice" and item.seq > 3])  # 不通知发起方
+        code, out, err = self.run_on("vm", "adopt", task_id, caller=federation_cli.as_agent(fresh))
+        self.assertEqual(code, 3, (out, err))  # 新会话已是当前执行方：没有可接手的角色
+        # A 的 worker 把第 4 次交接投给新会话：普通交接（第二行、页脚带 --attempt 4）
+        transport = RecordingTransport(Provider.CODEX)
+        with self.store("vm") as store:
+            FederationDispatcher(store, self.ident("vm"), RelayPaths(self.states["vm"]),
+                                 discover=lambda: [fresh], transports={Provider.CODEX: transport},
+                                 reply_address=None, command="ab").run_once()
+        [(_endpoint, text)] = [(call[0], call[1]) for call in transport.calls]
+        self.assertEqual(text.splitlines()[1], "需要你做：完成任务后按末尾命令汇报")
+        self.assertIn(f"ab report {task_id} --origin-device vm --attempt 4 --result", text)
+        # 文字输出：已开第 N+1 次尝试给本会话
+        other = endpoint(replace(federation_cli.LOCAL_REVIEW.ref, native_id="review-thread-3"), name="review3")
+        self.endpoints["vm"] = [federation_cli.ORIGIN, other]
+        code, out, err = self.run_on("vm", "adopt", task_id, "--as", "executor", caller=federation_cli.as_agent(other))
+        self.assertIn(code, (0, 6), (out, err))
+        self.assertIn("已接手执行方：已开第 5 次尝试给本会话", out)
 
     def test_claimed_receipt_is_not_retargeted(self) -> None:
         # O3：已领取（intent 之后）的回执不改投，投递设备可能正在外调
@@ -2073,8 +2109,6 @@ class FedCommandMatrixTests(unittest.TestCase):
         reviewer = fc.LOCAL_REVIEW.ref.native_id
         for device, phase, caller, phrase in (
                 ("win", "review_open", FED_SUCC_B, f"正在复核：复核方 vm 上的 codex@id:{reviewer}，是否已交结论以发起设备为准"),
-                ("vm", "review_open", FED_SUCC_A, f"{reviewer}，尚未交结论"),
-                ("vm", "review_changes", FED_SUCC_A, f"{reviewer}，已要求修改"),
                 ("win", "awaiting_acceptance", FED_SUCC_B, "现状：待验收"),
                 ("win", "handoff_delivered", FED_GROK_B, "本会话没有收件通道，不能作为改派目标：要换执行方，请发起方从 "
                                                          f"{command_name()} peers --all-devices 选能收件的会话改派")):
@@ -2091,6 +2125,23 @@ class FedCommandMatrixTests(unittest.TestCase):
                 if caller is not FED_GROK_B:
                     self.assertIn(f"请发起方在发起设备上用 {command_name()} status {task_id} 查看后决定", text)
 
+    def test_authority_local_review_refusal_uses_the_local_form(self) -> None:
+        # §106.4 起发起设备本机的执行方可以接：当前工作是本机复核时与本机任务同一套 adopt_nothing 说明（复核方不接手）
+        fc = federation_cli
+        reviewer = fc.LOCAL_REVIEW.ref.native_id
+        for phase, phrase, commands in (
+                ("review_open", f"复核方 codex@id:{reviewer} 尚未交结论，复核方不接手", 1),
+                ("review_changes", f"复核方 codex@id:{reviewer} 已要求修改：发起方下一次 retry 是把返工交给实现方", 0)):
+            with self.subTest(phase=phase), self.fresh() as f:
+                task_id = self.phase(f, phase)
+                f.endpoints["vm"] = [fc.ORIGIN, fc.LOCAL_REVIEW, FED_SUCC_A]
+                code, out, err = f.run_on("vm", "adopt", task_id, "--as", "executor", "--json",
+                                          caller=fc.as_agent(FED_SUCC_A))
+                self.assertEqual((code, json.loads(out).get("code")), (3, "adopt_nothing"), err)
+                text = json.loads(out).get("reasonText", "")
+                self.assertIn(phrase, text)
+                self.assertEqual(len(copyable_commands(text)), commands, text)
+
     def test_authority_executor_refusal_matrix(self) -> None:
         fc = federation_cli
         for phase in LOCAL_PHASES:
@@ -2098,10 +2149,13 @@ class FedCommandMatrixTests(unittest.TestCase):
                 expected: dict[str, object] = {}
                 if phase == "handoff_delivered" and caller is FED_SUCC_A:
                     expected = {"retry --force --to": ("handoff", fc.DEV_A, FED_SUCC_A.ref.native_id)}
+                if phase == "review_open":
+                    # §106.4：当前工作在发起设备本机时与本机任务同一套拒绝说明，复核已送达未交结论给改派写法
+                    expected = {"retry --origin-device --force --to": ("review", fc.DEV_A, FED_SUCC_A.ref.native_id)}
 
                 def build(f, phase=phase, caller=caller):  # noqa: ANN001,ANN202
                     task_id = self.phase(f, phase)
-                    f.endpoints["vm"] = [fc.ORIGIN, fc.LOCAL_REVIEW, caller]
+                    f.endpoints["vm"] = [fc.ORIGIN, fc.LOCAL_REVIEW, caller] + ([] if caller is FED_SUCC_A else [FED_SUCC_A])
                     return task_id
 
                 def outputs(f, task_id, caller=caller):  # noqa: ANN001,ANN202

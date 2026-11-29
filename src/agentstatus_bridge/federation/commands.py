@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from ..closure import ACCEPTED
+from ..closure import ACCEPT_NOTE_LABEL, ACCEPTED
 from ..endpoints import ADAPTERS, Caller, DiscoverySources, Endpoint, discover
 from ..endpoints import _ids_complete  # pyright: ignore[reportPrivateUsage]  与本机解析/名字投影同一身份判据（§94.1）
 from ..ids import short
@@ -41,9 +41,22 @@ from ..labels import (
     review_capacity_hint,
     silent_minutes,
 )
-from ..model import PHASE_LABELS, Attempt, Delivery, EndpointRef, Phase, Provider, ReportKind, Task, TaskView
+from ..model import (
+    ADOPT_REPORT_KIND,
+    PHASE_LABELS,
+    Attempt,
+    Delivery,
+    EndpointRef,
+    Phase,
+    Provider,
+    ReportKind,
+    Task,
+    TaskView,
+)
 from ..naming import command_name
 from ..native_names import UUID_SHAPE, full_id_token, remote_display, remote_path
+from ..latest_result import RESULT_KINDS, LatestResult, ResultFile
+from ..latest_result import lines as latest_lines
 from ..platforms import process as procfs
 from ..platforms.factory import get_platform
 from ..platforms.types import Capability
@@ -243,6 +256,49 @@ def adopt_origin(rt: Runtime, task: FedTask, ref: EndpointRef, *, forced: bool,
     try:
         return authority.adopt_origin(rt.store, rt.ident, task, origin=origin, actor=actor, forced=forced,
                                       now=now_ms(), origin_class=origin_class)
+    except StoreError as error:
+        raise FedCliError(error.code) from error
+
+
+def authority_supports_adopt(rt: Runtime, task: FedTask) -> bool:
+    """发起设备认不认接手请求（汇报种类 adopt，§106.4）：本机就是权威时恒认；否则看缓存目录里 A 声明的 features。
+
+    旧 A、目录还没缓存，或快照超限丢了 features 都按不认处理：执行设备退回请发起方改派的说明，不发这个种类。
+    """
+    return task.authority_device == rt.ident.device_id or "adoptExecutor" in directory.device_features(
+        rt.store, task.authority_device)
+
+
+def request_executor_adopt(rt: Runtime, task: FedTask, attempt: FedAttempt, me: Endpoint, *, forced: bool,
+                           caller_class: str | None) -> tuple[TargetRef, mirror.ReportResult]:
+    """执行设备上的新会话 me 请求接手第 attempt.seq 次交接（§106.4）：绑定 me 的持久 endpointId，提交一封 report 信封，
+    种类 adopt、可选键 adopt={to, forced}。actor 仍是原执行方（发起设备现有的汇报方核验照常通过），类别是 me 的。
+
+    资格（可改派的交接、能收件、原会话在不在、发起设备声明了能力）由调用方先判；这里的写入与普通汇报同一事务路径
+    （reportNo 高水位、源端终态冻结、outbox）。返回 (me 的 TargetRef, 提交结果)。
+    """
+    local = mirror.local_binding(attempt)
+    if local is None:
+        raise FedCliError("reporter_mismatch")  # 收信时没有本机绑定的尝试没有原执行方可代表
+    to = local_target(rt, me)
+    reporter = authority.actor_for(attempt.target, wire_token=full_id_token(local))
+    try:
+        result = mirror.submit_report(rt.store, rt.ident, mirror.LocalReport(
+            task=task, attempt=attempt, kind=ADOPT_REPORT_KIND, note="", refs=[], commit=None, reporter=reporter,
+            reporter_class=caller_class or "unknown", source="agent",
+            adopt={"to": to.remote.to_dict(), "forced": forced}), now=now_ms(), command=command_name())
+    except StoreError as error:
+        raise FedCliError(error.code) from error
+    return to, result
+
+
+def adopt_executor_here(rt: Runtime, task: FedTask, attempt_seq: int, me: Endpoint, *,
+                        forced: bool) -> authority.AdoptOutcome:
+    """发起设备本机的执行方由本机新会话 me 接手（§106.4 第 3 条）：与接手请求同一个权威端改派函数，不经信封。"""
+    to = local_target(rt, me)
+    try:
+        return authority.adopt_executor(rt.store, rt.ident, task, attempt_seq=attempt_seq, to=to, forced=forced,
+                                        now=now_ms())
     except StoreError as error:
         raise FedCliError(error.code) from error
 
@@ -485,8 +541,11 @@ def set_control(rt: Runtime, task: FedTask, action: str, *, caller: Caller) -> t
 
 
 def finish(rt: Runtime, task: FedTask, state: str, *, caller: Caller, caller_class: str | None,
-           reason: str | None = None, force: bool = False) -> authority.FinishOutcome:
-    """accept/close：终态与结束回执同一事务；结束回执以决定者会话的名义发出（与本机 `_closure_decider` 同口径）。"""
+           reason: str | None = None, force: bool = False, note: str | None = None) -> authority.FinishOutcome:
+    """accept/close：终态与结束回执同一事务；结束回执以决定者会话的名义发出（与本机 `_closure_decider` 同口径）。
+
+    note 是验收结论（§106.1）：只记在发起设备 accepted 事件的 detail 并写进结束回执，不进 checkpoint。
+    """
     task = _decidable(task, caller)
     if state == ACCEPTED:
         if task.finished:
@@ -501,7 +560,8 @@ def finish(rt: Runtime, task: FedTask, state: str, *, caller: Caller, caller_cla
     decider = full_id_token(caller.endpoint.ref) if caller.endpoint is not None else "用户"
     try:
         return authority.finish(rt.store, rt.ident, task, state=state, reason=reason, decider=decider, sender=sender,
-                                sender_class=caller_class or "unknown", now=now_ms(), command=command_name())
+                                sender_class=caller_class or "unknown", now=now_ms(), command=command_name(),
+                                note=note)
     except StoreError as error:
         raise FedCliError(error.code) from error
 
@@ -607,7 +667,8 @@ def target_text(token: str) -> str:
 
 
 _DELIVERY_VALUES = frozenset(item.value for item in Delivery)
-_REPORT_KIND_VALUES = frozenset(item.value for item in ReportKind)
+# 汇报类别的显示闭集：工作汇报的各类，加接手请求 adopt（§106.4；不是 ReportKind，不推进工作状态）
+_REPORT_KIND_VALUES = frozenset({*(item.value for item in ReportKind), ADOPT_REPORT_KIND})
 
 
 def unknown_text(value: object) -> str:
@@ -806,6 +867,9 @@ def fed_event_text(event: Mapping[str, Any]) -> tuple[str, object]:
     label = FEDERATION_EVENT_LABELS.get(kind) or EVENT_LABELS.get(kind)
     if kind == "origin_reminded":
         label = reminded_label(detail) or label
+    if kind in ("report_accepted", "report_rejected") and detail.get("kind") == ADOPT_REPORT_KIND:
+        # 镜像上接手请求的裁决（§106.4，mirror._apply_decision 记 kind）；权威端的拒绝事件同样带 kind
+        label = "发起设备已采纳接手请求" if kind == "report_accepted" else "接手请求未被发起设备采纳"
     if label is None:
         if kind.startswith("delivery_"):
             state = kind.removeprefix("delivery_")
@@ -824,7 +888,7 @@ def fed_event_text(event: Mapping[str, Any]) -> tuple[str, object]:
     adopted = adopted_note(kind, detail)
     if adopted is not None:
         extra = adopted  # 接手事件（§105.3），与本机时间线同一附注
-    if kind == "report_rejected" and "kind" in detail:
+    if kind == "report_rejected" and "kind" in detail and detail.get("kind") != ADOPT_REPORT_KIND:
         extra = "；".join(part for part in (str(extra), f"类别 {report_kind_text(detail.get('kind'))}") if part)
     if kind == "notification_skipped" and reason in CAPACITY_CODES:
         extra = notification_capacity_hint(str(reason))
@@ -844,6 +908,84 @@ def _report_rows(rt: Runtime, task: FedTask) -> list[dict[str, Any]]:
     return rows
 
 
+def latest_result(rt: Runtime, task: FedTask) -> LatestResult | None:
+    """跨设备任务的最新结果（§106.2）：从 fed_reports 取最新一份结果类汇报（说明可以为空）（按尝试序号、汇报序号）。
+
+    - 发起设备：只认已采纳的汇报；说明取 report_json；附件按 report_operation_id 连 fed_attachments，远端汇报给 relay
+      落地后的本机路径（没落地 path 为空、写「未落地」，只传引用的写「未传输」），发起设备本机参与方的汇报给它的原始路径；
+      时刻是采纳那条事件的时刻（发起设备的钟）。
+    - 镜像：只看得到本设备自己交出的汇报，已知被拒或被越过的不算；附件只给名字与 sha256（staging 副本不是给人看的路径）；
+      时刻是本设备交出时记的事件。
+    过了保留期的汇报只剩类别，标 expired。
+    """
+    me = rt.ident.device_id
+    found: list[dict[str, Any]] = []
+    for row in rt.store.reports(task.authority_device, task.task_id):
+        if row["report"].get("kind") not in RESULT_KINDS:
+            continue
+        if not task.is_authority and row["reporter_device"] != me:
+            continue
+        decision = rt.store.decision(str(row["reporter_device"]), str(row["operation_id"]))
+        verdict = decision["decision"] if decision else None
+        if (verdict != "accepted") if task.is_authority else (verdict in ("rejected", "superseded")):
+            continue
+        found.append(row)
+    if not found:
+        return None
+    row = max(found, key=lambda item: (int(item["attempt_seq"]), int(item["report_no"])))
+    report: dict[str, Any] = row["report"]
+    kind, seq = str(report["kind"]), int(row["attempt_seq"])
+    if task.is_authority:
+        at = rt.store.latest_event_at(task.authority_device, task.task_id, kind, attempt_seq=seq)
+    else:
+        at = rt.store.latest_event_at(task.authority_device, task.task_id, f"report_{kind}_saved", attempt_seq=seq,
+                                      report_no=int(row["report_no"]))
+    reported_at = _seconds(at)
+    if report.get("contentExpired") is True:
+        return LatestResult(attempt=seq, kind=kind, reported_at=reported_at, note=None, expired=True)
+    files: list[ResultFile] = []
+    reporter_local = row["reporter_device"] == me
+    base = rt.paths.delivery_base(rt.store.ledger_instance_id())
+    # 附件清单取汇报自带的 refs（本机参与方的汇报不经信封，没有 manifest 行）；远端汇报的落地位置按 ref_index 连
+    # fed_attachments（report_operation_id = fed_reports.operation_id，登记顺序与 refs 相同）
+    landed = {int(item["ref_index"]): item for item in rt.store.report_attachments(str(row["operation_id"]))}
+    raw_refs = report.get("refs")
+    for index, ref in enumerate(raw_refs if isinstance(raw_refs, list) else []):
+        if not isinstance(ref, dict):
+            continue
+        path: str | None = None
+        status = "mirror"
+        if task.is_authority and reporter_local:
+            # 发起设备本机汇报方（§106 审计 A5）：先于传输方式判，超限只记引用的文件同样给原始路径，另标「只有引用」
+            original = ref.get("originalPath")
+            path = original if isinstance(original, str) and original else None
+            status = "local" if ref.get("transfer") == "blob" else "local_reference"
+        elif ref.get("transfer") != "blob":
+            status = "reference"
+        elif task.is_authority:
+            item = landed.get(index)
+            ready = (item is not None and item["state"] == "ready" and item["location"] == "delivery"
+                     and item["local_relpath"])
+            path, status = (str(base / str(item["local_relpath"])), "landed") if ready and item else (None, "not_landed")
+        size, digest, name = ref.get("size"), ref.get("sha256"), ref.get("name")
+        files.append(ResultFile(name=name if isinstance(name, str) else "", path=path,
+                                size=size if isinstance(size, int) and not isinstance(size, bool) else None,
+                                sha256=digest if isinstance(digest, str) else None, status=status))
+    note, commit = report.get("note"), report.get("commit")
+    return LatestResult(
+        attempt=seq, kind=kind, reported_at=reported_at, note=note if isinstance(note, str) else None, files=files,
+        commit=str(commit["commit"]) if isinstance(commit, dict) and isinstance(commit.get("commit"), str) else None,
+        commit_verified=not isinstance(commit, dict) or commit.get("verified") is not False,
+    )
+
+
+def result_lines(rt: Runtime, task: FedTask) -> list[str]:
+    """`status --result` 的跨设备文字：标题行与本机同一写法，文件名与路径来自远端，按远端字符串转义。"""
+    heading = f"跨设备任务 {short(task.task_id)}  {title_text(task.title)}"
+    return latest_lines(heading, latest_result(rt, task), display=lambda value: remote_display(str(value)) or "",
+                        display_path=lambda value: remote_path(str(value)) or "")
+
+
 def task_document(rt: Runtime, task: FedTask, *, now: int, include_body: bool = False,
                   events: bool = False) -> dict[str, Any]:
     """status/tasks --json 的联邦形状：scope=federation，不伪造本机进程字段。
@@ -859,7 +1001,13 @@ def task_document(rt: Runtime, task: FedTask, *, now: int, include_body: bool = 
         "title": task.title, "phase": view.phase.value, "reason": view.reason, "revision": task.revision,
         "lastSyncAt": task.last_sync_at, "syncRequired": task.sync_required, "archived": task.local_archived,
         "stalled": stalled(rt, task, now=now), "attempts": _attempt_rows(rt, attempts), "reports": _report_rows(rt, task),
+        # 验收时刻（§106.1 补上）：镜像从 checkpoint 也有这个值；毫秒，与 lastSyncAt 同单位
+        "acceptedAt": task.state.get("acceptedAt") if isinstance(task.state.get("acceptedAt"), int) else None,
     }
+    accept_note = (rt.store.accepted_note(task.authority_device, task.task_id)
+                   if task.is_authority and document["acceptedAt"] is not None else None)
+    if accept_note is not None:
+        document["acceptNote"] = accept_note  # 验收结论只在发起设备（§106.1）；镜像不显示，没写时不出现该键
     if events:
         document["events"] = _event_rows(rt, task, TIMELINE_JSON_EVENTS)
         if task.is_authority:
@@ -904,6 +1052,8 @@ def task_lines(rt: Runtime, task: FedTask, *, now: int, show_body: bool = False)
              else f"{PHASE_LABELS[view.phase]}（{reason_label(rt, task, view, now / 1000.0)}）")
     lines = [f"跨设备任务 {short(task.task_id)}  {title_text(task.title)}",
              f"  {role}；{state}；最近同步 {age} 秒前{flags}"]
+    if "acceptNote" in document:
+        lines.append(f"  {ACCEPT_NOTE_LABEL}{document['acceptNote']}")  # 发起设备本机写的结论，不是远端内容
     if document["stalled"]:
         lines.append("  需处理：远端离线/传输未恢复（待传超过 30 分钟；不改变任务状态）")
     for row, attempt in zip(document["attempts"], display_attempts(rt, task)):

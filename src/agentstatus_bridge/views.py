@@ -12,7 +12,7 @@ import re
 import time  # 时刻实现已收拢到 labels；测试仍经 views.time 打补丁（同一模块对象）
 from typing import Any
 
-from .closure import ClosureOutcome
+from .closure import ACCEPT_NOTE_LABEL, ClosureOutcome
 from .native_names import NO_NAMES, NameBook
 from .ids import short
 from .labels import (
@@ -253,6 +253,9 @@ def _task_document(
         document["follows"] = follows  # send --follows 记下的旧任务（§93.3）；无关联时不出现该键
     if task.is_fyi:
         document["fyi"] = True  # 一句话告知（§95.5.7）；普通任务不出现该键
+    accept_note = store.accepted_note(task.id) if task.accepted_at is not None else None
+    if accept_note is not None:
+        document["acceptNote"] = accept_note  # 验收结论（§106.1）；没写结论时不出现该键
     return document
 
 
@@ -298,6 +301,9 @@ def _print_task(
         flow = "告知（只需读到，不汇报、不验收）"
     else:
         print(f"任务 {short(task.id)} {title} {PHASE_LABELS[view.phase]}：{reason_text(shown_reason(view, now))}")
+        accept_note = store.accepted_note(task.id) if task.accepted_at is not None else None
+        if accept_note is not None:
+            print(f"{ACCEPT_NOTE_LABEL}{accept_note}")  # 验收结论（§106.1）紧跟「已验收」那一行
         flow = "交接" if task.flow is Flow.HANDOFF else f"实现 → 复核（{names.text(task.reviewer) if task.reviewer else '?'}）"
     origin = names.text(task.origin) if task.origin else "用户"
     print(f"流程：{flow}；发起：{origin}；创建于 {_age(task.created_at, now)}")
@@ -345,7 +351,7 @@ def _print_task(
     if hint.missing and view.current is not None:
         current = view.current
         ref = short(task.id)
-        # 未确证离开 Codex 队列时消息可能还在原生队列里，恢复同一 thread 后会继续执行（docs/ab.md §7）
+        # 未确证离开 Codex 队列时消息可能还在原生队列里，恢复同一 thread 后会继续执行（docs/ab-reference.md §7）
         maybe_queued = (
             current.target.provider is Provider.CODEX
             and current.delivery is Delivery.QUEUED
@@ -409,6 +415,8 @@ def _local_event_text(event: Mapping[str, Any]) -> tuple[str, object]:
     extra = detail.get("note") or detail.get("text") or reason_text(detail.get("reason"))
     if kind == "origin_reminded" and silent_minutes(detail) is not None:
         extra = ""  # 沉默提醒的分钟数已写进标签，原因不再重复（缺分钟数时照常写原因）
+    if kind == "accepted":
+        extra = ""  # 验收结论（§106.1）已在 status 的「已验收」行后显示，时间线只写「验收」，不再重复
     adopted = adopted_note(kind, detail)
     if adopted is not None:
         extra = adopted  # 接手事件（§105.3）：只标强接，完整 ID 留在 --json

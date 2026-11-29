@@ -277,6 +277,10 @@ def _optional_time(value: object, name: str) -> int | None:
     return int(value)  # pyright: ignore[reportArgumentType]
 
 
+# checkpoint 里关闭原因的上限（码位）：发出端截短，接收端超长整封拒收（§106.6 第 4 条）
+MAX_CLOSE_REASON_CHARS = 64
+
+
 @dataclass(frozen=True)
 class Checkpoint:
     """A 的当前任务快照（§88.4）：有界、自包含，不含历史正文、报告正文、附件字节或本机 PID/路径。
@@ -331,7 +335,9 @@ class Checkpoint:
             "verdict": self.verdict,
             "acceptedAt": self.accepted_at,
             "closedAt": self.closed_at,
-            "closeReason": self.close_reason,
+            # 关闭原因按码位截到 64 字（§106.6 第 4 条）：发起设备 state 与事件里保留完整原因，线上只发截短的一份，
+            # 镜像的 from_dict 照旧拒收超长值；之前因超长被拒的任务，下一次同步发出截短后的 checkpoint 即自愈
+            "closeReason": None if self.close_reason is None else self.close_reason[:MAX_CLOSE_REASON_CHARS],
             "notifyOrigin": self.notify_origin,
             "allowShared": self.allow_shared,
         }
@@ -373,8 +379,12 @@ class Checkpoint:
         if not all(is_hex32(member) for member in member_items) or len(member_items) > 8:
             raise CodecError("frame_invalid", "checkpoint_members")
         reason = data.get("closeReason")
-        if reason is not None and (not isinstance(reason, str) or len(reason) > 64):
+        if reason is not None and not isinstance(reason, str):
             raise CodecError("frame_invalid", "checkpoint_reason")
+        if reason is not None:
+            # 读方不得比任何发过的写方严（§106 审计 B8）：旧发起设备（W3.21、0cb09bf）仍可能发出超过 64 字的原因，
+            # 按码位截短后照收；类型不对仍拒收
+            reason = reason[:MAX_CLOSE_REASON_CHARS]
         notify, shared = data.get("notifyOrigin", True), data.get("allowShared", False)
         if not isinstance(notify, bool) or not isinstance(shared, bool):
             raise CodecError("frame_invalid", "checkpoint_options")

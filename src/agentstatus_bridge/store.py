@@ -12,7 +12,7 @@ from .platforms.factory import get_platform
 from contextlib import ExitStack
 from .platforms.types import Presence
 
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 import json
 import math
@@ -1260,8 +1260,9 @@ class Store:
             self._touch(conn, row["task_id"], now)
             self._event(conn, row["task_id"], event, now, attempt_seq=row["seq"], detail=detail)
 
-    def update_task(self, task_id: str, *, now: float, event: str, **fields: object) -> None:
-        """更新任务控制/验收字段（白名单）。"""
+    def update_task(self, task_id: str, *, now: float, event: str, detail: dict[str, Any] | None = None,
+                    **fields: object) -> None:
+        """更新任务控制/验收字段（白名单）；detail 进同一事务里那条事件（验收结论 §106.1 记在 accepted 的 detail.note）。"""
         unknown = set(fields) - _TASK_FIELDS
         if unknown:
             raise ValueError(f"unsupported task fields: {sorted(unknown)}")
@@ -1276,7 +1277,7 @@ class Store:
                 )
             else:
                 self._touch(conn, task_id, now)
-            self._event(conn, task_id, event, now)
+            self._event(conn, task_id, event, now, detail=detail)
 
     # ---- 会话接管（DESIGN §105） ----
 
@@ -1376,6 +1377,51 @@ class Store:
             (task_id, attempt_seq, kind),
         ).fetchone()
         return None if row is None or row["id"] is None else int(row["id"])
+
+    def accepted_note(self, task_id: str) -> str | None:
+        """验收结论（§106.1）：最近一条 accepted 事件 detail 里的 note；没有、为空或形状不对为 None。
+
+        单独按 kind 查，不受 status 时间线条数限制。结论只在这里与结束回执正文里，不进摘要、日志与诊断。
+        """
+        row = self._conn.execute(
+            "SELECT detail FROM events WHERE task_id = ? AND kind = 'accepted' ORDER BY id DESC LIMIT 1", (task_id,)
+        ).fetchone()
+        note = _load_dict(row["detail"]).get("note") if row is not None else None
+        return note if isinstance(note, str) and note else None
+
+    def first_event_at(self, task_id: str, *, attempt_seq: int, kind: str) -> float | None:
+        """某尝试上某类事件最早一条的时刻；没有为 None（结果回执用时的起点，§106.3）。"""
+        row = self._conn.execute(
+            "SELECT MIN(at) AS at FROM events WHERE task_id = ? AND attempt_seq = ? AND kind = ?",
+            (task_id, attempt_seq, kind),
+        ).fetchone()
+        return None if row is None or row["at"] is None else float(row["at"])
+
+    def latest_event(self, task_id: str, kinds: Sequence[str]) -> dict[str, Any] | None:
+        """该任务最近一条 kind 在 kinds 里的事件（形状同 events 的一项）；没有为 None（`status --result`，§106.2）。"""
+        if not kinds:
+            return None
+        marks = ", ".join("?" for _ in kinds)
+        row = self._conn.execute(
+            f"SELECT attempt_seq, at, kind, detail FROM events WHERE task_id = ? AND kind IN ({marks})"
+            " ORDER BY id DESC LIMIT 1", (task_id, *kinds),
+        ).fetchone()
+        if row is None:
+            return None
+        return {"attemptSeq": row["attempt_seq"], "at": row["at"], "kind": row["kind"], "detail": _load_dict(row["detail"])}
+
+    def latest_event_for(self, task_id: str, kinds: Sequence[str], attempt_seq: int) -> dict[str, Any] | None:
+        """某一次尝试最近一条 kind 在 kinds 里的事件（`status --result` 推旧行复核结论的类别，§106 审计 A4）。"""
+        if not kinds:
+            return None
+        marks = ", ".join("?" for _ in kinds)
+        row = self._conn.execute(
+            f"SELECT attempt_seq, at, kind, detail FROM events WHERE task_id = ? AND attempt_seq = ? AND kind IN ({marks})"
+            " ORDER BY id DESC LIMIT 1", (task_id, attempt_seq, *kinds),
+        ).fetchone()
+        if row is None:
+            return None
+        return {"attemptSeq": row["attempt_seq"], "at": row["at"], "kind": row["kind"], "detail": _load_dict(row["detail"])}
 
     def events(self, task_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
         rows = self._conn.execute(

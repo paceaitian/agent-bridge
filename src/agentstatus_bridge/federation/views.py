@@ -15,6 +15,7 @@ from ..store import StoreError
 from ..transports.codex_rpc import STEER_PATHS, STEER_REJECTED_CODES
 from ..native_names import UUID_SHAPE, remote_display
 from ..model import (
+    ADOPT_REPORT_KIND,
     ASK_OPTION,
     AUTO_RETRY_REASONS,
     EXPECT_OPTION,
@@ -296,6 +297,8 @@ def derive_work(role: str, reports: Iterable[tuple[int, Mapping[str, Any], str |
     if role == "notice":
         return effective
     for number, fact, decision in sorted(reports, key=lambda item: item[0]):
+        if fact.get("kind") == ADOPT_REPORT_KIND:
+            continue  # 接手请求（§106.4）不改工作状态：无论裁决如何都不计入，也不打断前缀
         if decision in ("rejected", "superseded"):
             continue  # 已知未采纳：不计入，但前缀仍然连续
         if not (decision == "accepted" or (decision is None and report_high > 0 and number == report_high)):

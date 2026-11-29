@@ -8,7 +8,7 @@
 - 不在提问等回答（question_asked）。
 
 只在 Linux 本机做。Windows 读不到轮次结束时刻与后台任务；跨设备时 B 不能往 A 的任务里加尝试。这两条都是已知限制，
-见 docs/ab.md。本模块只放纯判定、正文与观察取样，排队在 dispatch（它有 select_generation）。
+见 docs/ab-reference.md「§104 已知限制」。本模块只放纯判定、正文与观察取样，排队在 dispatch（它有 select_generation）。
 """
 
 from __future__ import annotations

@@ -13,7 +13,7 @@ from __future__ import annotations
 from .platforms.factory import get_platform
 from .platforms.types import Presence
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 import hashlib
 from pathlib import Path
@@ -25,6 +25,7 @@ from .ids import short
 from .endpoints import Caller, codex_holdings
 from .model import (
     ASK_OPTION,
+    DEFER_OPTION,
     RECEIPT_OF_OPTION,
     UNRESOLVED_NATIVE_ID,
     Attempt,
@@ -42,7 +43,7 @@ from .model import (
     origin_sender,
     work_attempts,
 )
-from .labels import next_step, review_capacity_hint
+from .labels import duration_text, next_step, review_capacity_hint
 from .paths import codex_home as default_codex_home
 from .store import CAPACITY_CODES, MAX_BODY_BYTES, MAX_FILES, Store, StoreError
 from .native_names import NO_NAMES, NameBook
@@ -225,20 +226,54 @@ def review_request_body(implement: Attempt, result: dict[str, object], names: Na
     return _fit_body(lines, implement.body.rstrip())
 
 
+def receipt_head(title: str, kind: ReportKind, executor: str, *, attempt_no: int | None = None,
+                 elapsed: float | None = None) -> str:
+    """结果回执首行（本机与跨设备共用，§106.3）：「你发起的任务「标题」已完成（对方）。」后面在同一行接用时。
+
+    attempt_no 是这次工作尝试在全部工作尝试里的序号（`model.work_attempts` 口径，通知与补充不算）：≥2 时写
+    「第 N 次尝试，用时 …。」，第 1 次只写「用时 …。」；elapsed（秒）为空时不写用时（直接调用、旧数据）。
+    """
+    head = f"你发起的任务{f'「{title}」' if title else ''}{REPORT_LABELS[kind]}（{executor}）。"
+    if elapsed is None:
+        return head
+    spent = f"用时 {duration_text(elapsed)}。"
+    return head + (f"第 {attempt_no} 次尝试，{spent}" if attempt_no is not None and attempt_no >= 2 else spent)
+
+
+def work_attempt_number(work_seqs: Iterable[int], seq: int) -> int:
+    """这次工作尝试是第几次（§106.3）：按序号排在它之前（含它自己）的工作尝试个数；通知与补充由调用方先剔除。"""
+    return sum(1 for item in work_seqs if item <= seq)
+
+
+def attempt_started_at(attempt: Attempt, store: Store | None = None) -> float:
+    """用时的起点（§106.3）：这次工作尝试建立的时刻。
+
+    `send --after` 的尝试 created_at 记的是下令时刻（`Store.add_attempt` 的 now，§104.9 二），改用它第一次进入发送
+    （`sending` 事件，含到点后桥内领取）的时刻；没有这条事件（已被时间线上限挤出）时退回 max(建立时刻, 定时时刻)。
+    被 `ab adopt` 接手的尝试照样从原尝试建立算起；返工、改派是新尝试。
+    """
+    due = attempt.options.get(DEFER_OPTION)
+    if not isinstance(due, int | float) or isinstance(due, bool):
+        return attempt.created_at
+    sent = store.first_event_at(attempt.task_id, attempt_seq=attempt.seq, kind="sending") if store is not None else None
+    return sent if sent is not None else max(attempt.created_at, float(due))
+
+
 def notice_body(
     task: Task, attempt: Attempt, kind: ReportKind, result: dict[str, object], *, next_text: str | None = None,
-    names: NameBook = NO_NAMES, ask: bool = False,
+    names: NameBook = NO_NAMES, ask: bool = False, attempt_no: int | None = None, elapsed: float | None = None,
 ) -> str:
     """回告发起方的结果通知；next_text 是写入后任务阶段对应的下一步（DESIGN §45.28.2）。
 
-    ask：执行方提问（§104.9 五），首行「对方在等你回答（任务仍在进行）：<问题>」，问题不再作为「结论」重复。
+    ask：执行方提问（§104.9 五），首行「对方在等你回答（任务仍在进行）：<问题>」，问题不再作为「结论」重复，也不写用时。
+    attempt_no、elapsed：首行的尝试序号与用时（§106.3，见 receipt_head）。
     """
     if ask:
         lines = ask_lines(str(result.get("note") or ""), names.local_wire(effective_target(attempt)))
         lines.extend(_describe_result({**result, "note": ""}))
     else:
-        title = f"「{task.title}」" if task.title else ""
-        lines = [f"你发起的任务{title}{REPORT_LABELS[kind]}（{names.local_wire(effective_target(attempt))}）。"]
+        lines = [receipt_head(task.title, kind, names.local_wire(effective_target(attempt)), attempt_no=attempt_no,
+                              elapsed=elapsed)]
         lines.extend(_describe_result(result))
     if next_text:
         lines.append(f"下一步：{next_text}")
@@ -424,7 +459,8 @@ def apply_report(
                 now=now,
             )
 
-        result: dict[str, object] = {"note": note, "files": files, "source": source, "reportedAt": now}
+        # kind（§106 审计 A4）：`status --result` 据此认出复核的通过/要求修改，不依赖会被裁掉的事件；JSON 列里新增的键，读方容忍
+        result: dict[str, object] = {"note": note, "files": files, "source": source, "reportedAt": now, "kind": kind.value}
         if commit is not None:
             result["commit"] = commit
         if kind is not ReportKind.ACK and not report.ask and ASK_OPTION in attempt.options:
@@ -503,7 +539,10 @@ def apply_report(
                     role=Role.NOTICE,
                     target=current_task.origin,
                     body=notice_body(current_task, attempt, kind, result, next_text=next_text, names=names,
-                                     ask=report.ask),
+                                     ask=report.ask,
+                                     attempt_no=work_attempt_number((item.seq for item in work_attempts(attempts)),
+                                                                    attempt.seq),
+                                     elapsed=now - attempt_started_at(attempt, store)),
                     refs=files,
                     now=now,
                     sender=caller.endpoint.ref if caller.endpoint else None,

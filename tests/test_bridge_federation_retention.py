@@ -57,7 +57,7 @@ class RetentionCase(RelayTestCase):
         self.tick()
         self.a.cycle()
 
-    def finished_task(self, content: bytes = b"# spec\n") -> tuple[FedTask, str]:
+    def finished_task(self, content: bytes = b"# spec\n", *, note: str | None = None) -> tuple[FedTask, str]:
         """A→B 带附件交接、B 带附件交结果、A 验收并送达结束回执；两边作业都已投、发件都已落账。"""
         refs = self.freeze(self.a, ("任务书.md", content))
         task, first = self.create(refs)
@@ -70,7 +70,7 @@ class RetentionCase(RelayTestCase):
         assert current is not None
         authority.finish(self.a.store, self.a.ident, current, state=ACCEPTED, reason=None, decider="owner",
                          sender=authority.actor_for(self.origin, wire_token="claude@vm"), sender_class="bypass",
-                         now=self.clock.now)
+                         now=self.clock.now, note=note)
         self.round_trip()
         finish_natives(self.a)
         finish_natives(self.b)
@@ -131,6 +131,40 @@ class CompactionTests(RetentionCase):
         self.assertEqual(self.table_counts(self.b)["fed_native_sends"], natives)
         # 已清过的任务不再处理
         self.assertEqual(self.sweep(self.a, days=40).compacted, 0)
+
+    def test_accept_note_is_cleared_everywhere_on_compaction(self) -> None:
+        """§106.1 负面验收：验收结论存在 A 的 accepted 事件 detail 与两边结束回执的正文/信封里，保留期清理后一处不剩。"""
+        marker = "NOTE-106-RETENTION"
+        task, _ = self.finished_task(note=f"验收结论正文 {marker}")
+        self.assertIn(marker, self.a.store.accepted_note(self.a.device_id, task.task_id) or "")
+        closures = [item for item in self.b.store.attempts(self.a.device_id, task.task_id) if item.is_closure]
+        self.assertTrue(closures and marker in closures[0].body)  # 执行设备收到的结束回执带结论
+        for device in (self.a, self.b):
+            self.assertEqual(self.sweep(device, days=31).compacted, 1, device.name)
+        self.assertIsNone(self.a.store.accepted_note(self.a.device_id, task.task_id))
+        self.assertIn("accepted", [event["kind"] for event in self.a.store.events(self.a.device_id, task.task_id)])
+        for device in (self.a, self.b):
+            conn = device.store.connection
+            for (table,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+                for row in conn.execute(f"SELECT * FROM {table}").fetchall():
+                    with self.subTest(device=device.name, table=table):
+                        self.assertNotIn(marker, repr(tuple(row)))
+
+    def test_adopt_request_target_is_cleared_on_compaction(self) -> None:
+        """§106.4：接手请求的可选键 adopt（新会话的远端引用与对端发布的名字）与汇报说明同样过保留期清掉，种类留下。"""
+        task, _ = self.finished_task()
+        marker = "ADOPT-106-RETENTION"
+        with self.a.store.transaction():
+            self.a.store.add_report(authority_device=self.a.device_id, task_id=task.task_id, attempt_seq=1,
+                                    reporter_device=self.b.device_id, report_no=9, operation_id="9" * 32,
+                                    report={"kind": "adopt", "note": "", "refs": [], "reportNo": 9,
+                                            "adopt": {"to": {"displayLabel": marker}, "forced": False}})
+            self.a.store.add_decision(reporter_device=self.b.device_id, report_operation_id="9" * 32,
+                                      authority_revision=1, decision="rejected", reason="task_finished")
+        self.assertEqual(self.sweep(self.a, days=31).compacted, 1)
+        [row] = [item for item in self.a.store.reports(self.a.device_id, task.task_id) if item["report_no"] == 9]
+        self.assertEqual(row["report"], {"kind": "adopt", "reportNo": 9, "contentExpired": True})
+        self.assertNotIn(marker, repr(self.a.store.reports(self.a.device_id, task.task_id)))
 
     def test_not_due_late_reference_and_unresolved_outbox_defer(self) -> None:
         task, _ = self.finished_task()

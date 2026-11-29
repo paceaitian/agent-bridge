@@ -17,7 +17,7 @@ import time
 from typing import Any
 
 from ..ids import new_id
-from ..model import QUIET_NOTICE_KINDS
+from ..model import ADOPT_REJECTED_OPTION, QUIET_NOTICE_KINDS
 from ..paths import ensure_private_dir, state_dir
 from ..platforms.factory import get_platform
 from ..store import StoreError
@@ -255,9 +255,15 @@ class FedAttempt:
         return self.role == "notice" and self.notice_kind == "fyi"
 
     @property
+    def is_adopt_rejection(self) -> bool:
+        """接手请求被发起设备拒绝的告知（§106.4）：options.adoptRejected 是拒绝原因码（经信封 data.options 带到执行设备）。"""
+        return self.role == "notice" and isinstance(self.options.get(ADOPT_REJECTED_OPTION), str)
+
+    @property
     def delivers_after_finish(self) -> bool:
-        """任务结束或暂停后仍投递：结束回执与告知（与本机 Attempt.delivers_after_finish 同口径）。"""
-        return self.is_closure or self.is_fyi
+        """任务结束或暂停后仍投递：结束回执与告知（与本机 Attempt.delivers_after_finish 同口径）；接手被拒的告知同样要送到
+        ——拒绝原因可能正是任务已结束，请求会话还在等它（§106.4）。"""
+        return self.is_closure or self.is_fyi or self.is_adopt_rejection
 
     @property
     def cancel_requested(self) -> bool:
@@ -747,6 +753,29 @@ class FederatedStore:
                 (authority_device, task_id, authority_device, task_id, MAX_EVENTS_PER_TASK),
             )
 
+    def latest_event_at(self, authority_device: str, task_id: str, kind: str, *, attempt_seq: int,
+                        report_no: int | None = None) -> int | None:
+        """本设备某尝试上最近一条 kind 事件的时刻（毫秒）；report_no 给出时还要 detail.reportNo 相同。没有为 None。"""
+        sql = ("SELECT MAX(at) FROM fed_events WHERE authority_device=? AND task_id=? AND kind=? AND attempt_seq=?"
+               + (" AND json_valid(detail_json) AND json_extract(detail_json,'$.reportNo')=?" if report_no is not None
+                  else ""))
+        params: tuple[object, ...] = (authority_device, task_id, kind, attempt_seq)
+        if report_no is not None:
+            params = (*params, report_no)
+        value = self._conn.execute(sql, params).fetchone()[0]
+        return value if isinstance(value, int) else None
+
+    def accepted_note(self, authority_device: str, task_id: str) -> str | None:
+        """验收结论（§106.1）：本设备最近一条 accepted 事件 detail 里的 note；只有发起设备会写，镜像恒为 None。
+
+        保留期清理（retention._compact_task）会把它从 detail 里删掉，之后同样为 None。
+        """
+        row = self._conn.execute(
+            "SELECT detail_json FROM fed_events WHERE authority_device=? AND task_id=? AND kind='accepted'"
+            " ORDER BY id DESC LIMIT 1", (authority_device, task_id)).fetchone()
+        note = load_dict(row[0]).get("note") if row is not None else None
+        return note if isinstance(note, str) and note else None
+
     def events(self, authority_device: str, task_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT attempt_seq,at,kind,detail_json FROM fed_events WHERE authority_device=? AND task_id=?"
@@ -1056,6 +1085,12 @@ class FederatedStore:
 
     def attachments(self, msg_id: str) -> list[dict[str, Any]]:
         rows = self._conn.execute("SELECT * FROM fed_attachments WHERE msg_id=? ORDER BY ref_index", (msg_id,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def report_attachments(self, report_operation_id: str) -> list[dict[str, Any]]:
+        """某份汇报带的附件 manifest（report_operation_id 连 fed_reports.operation_id，§106.2 status --result）。"""
+        rows = self._conn.execute("SELECT * FROM fed_attachments WHERE report_operation_id=? ORDER BY msg_id, ref_index",
+                                  (report_operation_id,)).fetchall()
         return [dict(row) for row in rows]
 
     def update_attachment(self, msg_id: str, ref_index: int, **columns: object) -> None:

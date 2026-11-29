@@ -105,6 +105,14 @@ RECEIPT_KINDS = frozenset({"result", "approve", "changes", "blocked", "failed", 
 ASK_OPTION = "ask"
 # 沉默提醒令牌的标记（§104.9 一）：`<attempt id>:silent:<锚点>`，记在 REMINDER_OPTION
 SILENT_TOKEN_MARK = ":silent:"
+# 跨设备接手执行方（DESIGN §106.4）：执行设备上的新会话经 report 信封发出的「接手请求」，汇报种类为 adopt（不是
+# ReportKind：不推进工作状态，权威端在汇报方核验之后、_accept_report 之前分支；只发给目录声明了 adoptExecutor 的发起设备）
+ADOPT_REPORT_KIND = "adopt"
+# 权威端改派开出的新尝试 options.adoptedFrom={"seq": 原尝试序号, "from": 原执行方完整 ID, "forced": 是否强接}；只在权威端，不上线
+ADOPTED_FROM_OPTION = "adoptedFrom"
+# 接手请求被权威端拒绝时发给请求会话的告知：notice 的 options.adoptRejected=拒绝原因码（经信封 data.options 带到执行设备，
+# 第二行据此写「需要你做：接手请求被发起设备拒绝（…）」；不用新的 noticeKind，旧读方的 checkpoint 闭集照收）
+ADOPT_REJECTED_OPTION = "adoptRejected"
 # 接手执行方（DESIGN §105.3）：当前工作尝试 options.adoptedBy=接手会话的 EndpointRef 字典、adoptedAt=接手时刻（秒）。
 # 只在本机 options，不改尝试的 target（投递历史与证据仍是原目标），不上线
 ADOPTED_BY_OPTION = "adoptedBy"

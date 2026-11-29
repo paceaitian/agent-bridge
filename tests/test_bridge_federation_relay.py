@@ -528,7 +528,7 @@ class WakeTests(RelayTestCase):
         self.b.cycle()
         self.tick(31_000)
         self.a.cycle()
-        self.assertEqual(directory.device_features(self.a.store, self.b.device_id), frozenset({"fyi", "ask"}))
+        self.assertEqual(directory.device_features(self.a.store, self.b.device_id), frozenset({"fyi", "ask", "adoptExecutor"}))
         # 旧版本对端的快照没有这个键：按空集，发起方据此拒发告知
         self.b.relay._directory = lambda: {  # pyright: ignore[reportPrivateUsage]
             "endpoints": [], "complete": True, "providers": {"codex": True}, "namePolicy": "agent-native-v1"}

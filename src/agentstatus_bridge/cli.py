@@ -17,7 +17,7 @@ import sys
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import __version__, adopt, claude_titles, envelope, summary
+from . import __version__, adopt, claude_titles, envelope, latest_result, summary
 from .platforms import process as procfs
 from .codex_metadata import command_scope
 from .native_names import (NO_NAMES, NameBook, SelectorError, full_id_token, parse_selector, remote_display, shown_name,
@@ -1133,6 +1133,16 @@ def cmd_status(args: argparse.Namespace) -> int:
     with _open_store() as store:
         # 待办而 worker 不在时的补拉由 main 结束时统一做（DESIGN §45.28.3），这里不重复拉起
         task = _task(store, args.task)
+        if getattr(args, "result", False):
+            # 只看最新结果（§106.2）：不做发现、不打现状，没有结果也退出 0
+            latest = latest_result.local_latest(store, task)
+            if args.json:
+                _print_json(latest_result.document(task.id, latest))
+            else:
+                title = f"「{task.title}」" if task.title else ""
+                for line in latest_result.lines(f"任务 {short(task.id)} {title}".rstrip(), latest):
+                    print(line)
+            return EXIT_OK
         hint = _NO_HINT
         names = NO_NAMES  # 已结束的任务不为排版另做发现：无同绑定名字证据即完整 ID（§91.4.2）
         if not task.finished:
@@ -1462,10 +1472,23 @@ def _cancel_ordinary_pending(store: Store, attempts: list[Attempt], *, reason: s
         )
 
 
+def _accept_note(args: argparse.Namespace) -> str | None:
+    """`accept --note/--note-file` 的验收结论（§106.1）：与 report 的说明同一读法与上限，超长报 note_too_large（退出 3），
+    在验收事务写入之前（命令入口公共的摘要刷新与按需拉起 worker 在它之前，二者无害）；去掉首尾空白后为空按没写。"""
+    note = _read_note(args)
+    if note is None:
+        return None
+    try:
+        return checked_note(note) or None
+    except ReportError as error:
+        raise CliError(error.code) from error
+
+
 def cmd_accept(args: argparse.Namespace) -> int:
+    note = _accept_note(args)
     found = _fed_lookup(args, write=True)
     if found is not None:
-        return _fed_finish(args, ACCEPTED, *found)
+        return _fed_finish(args, ACCEPTED, *found, note=note)
     endpoints = discover()
     caller = identify_caller(endpoints)
     with _open_store() as store:
@@ -1490,9 +1513,11 @@ def cmd_accept(args: argparse.Namespace) -> int:
             _cancel_ordinary_pending(store, attempts, reason="accepted", now=now)
             outcome = queue_closures(
                 store, current, store.attempts(task.id), ACCEPTED,
-                now=now, decider=decider, reason=None, sender=sender, sender_class=sender_class,
+                now=now, decider=decider, reason=None, sender=sender, sender_class=sender_class, note=note,
             )
-            store.update_task(task.id, now=now, event="accepted", accepted_at=now)
+            # 验收结论记在 accepted 事件的 detail.note（§106.1，schema 不变）；不进摘要、日志与诊断
+            store.update_task(task.id, now=now, event="accepted", detail={"note": note} if note else None,
+                              accepted_at=now)
         if args.json:
             _print_json({"ok": True, "id": task.id, "phase": Phase.DONE.value,
                          "closure": _closure_document(outcome, NameBook.of(endpoints))})
@@ -1639,7 +1664,7 @@ def _rework_body(first: Attempt, current: Attempt, task: Task, extra: str | None
     交过结果后的返工把发起方的要求放在最前；--force 而对方还没交结果时不写「意见」，正文接最近一次实际发出的那条
     （不是首条任务正文），首行三选一：改派到另一个会话写「改由你接手」（改派优先），复核已通过后写「请重新复核」，
     其余写【重发】「可能已经送达」。
-    超过正文上限时截断末尾并标「…（已截断）」（长要求请改用 --ref，docs/ab.md 写明）。
+    超过正文上限时截断末尾并标「…（已截断）」（长要求请改用 --ref，docs/ab-reference.md §5 写明）。
     """
     result = current.result if isinstance(current.result, dict) else {}
     note = result.get("note")
@@ -1865,7 +1890,7 @@ def _retry_in_transaction(
     fields: dict[str, object] = {"control": "active"}
     if task.verdict is not None:
         fields["verdict"] = None
-    store.update_task(task.id, now=now, event="retry", **fields)
+    store.update_task(task.id, now=now, event="retry", detail=None, **fields)
     return attempt, undelivered, rework
 
 
@@ -2007,7 +2032,8 @@ def cmd_adopt(args: argparse.Namespace) -> int:
 
     调用方必须是认得出的 agent 会话（用户在终端本来就能验收、关闭）。角色与拒绝码见 adopt.choose：原会话按本轮
     发现判在不在，仍在时要 --force。接发起方改任务 origin 并改投排队中的通知；接执行方在当前工作尝试上记 adoptedBy，
-    之后的汇报归属、补充、催促与结束回执都认接手方。跨设备任务只能在权威设备上接发起方（_fed_adopt）。
+    之后的汇报归属、补充、催促与结束回执都认接手方。跨设备任务（_fed_adopt，§106.4）：发起方只能在发起设备上接；执行方在
+    执行设备上接（提交接手请求，发起设备新开一次交接），发起设备本机的执行方在发起设备上接（直接新开一次交接）。
     校验与写入在同一个事务里，世界变了就照常报原来那些错误。
     """
     endpoints = discover()
@@ -2199,8 +2225,18 @@ def _fed_phase_text(rt: FedRuntime, task: FedTask) -> str:
     return f"现状：{PHASE_LABELS[fed.view_of(rt, task).phase]}"
 
 
-def _remote_executor_refusal(rt: FedRuntime, task: FedTask, me: Endpoint) -> CliError:
+# _remote_executor_refusal 的首句：执行设备上、发起设备未声明接手能力时（§105.11 原文不变，§106.4 混合版本退回）；
+# 发起设备上、执行方在别的设备时（§106.4：执行方只能在执行设备上接）
+REMOTE_EXECUTOR_UNSUPPORTED_HEAD = "跨设备任务的执行方本轮不能接手"
+REMOTE_EXECUTOR_ELSEWHERE_HEAD = "这次交接的执行方在别的设备上，要由那台设备上的新会话接手"
+
+
+def _remote_executor_refusal(rt: FedRuntime, task: FedTask, me: Endpoint, *,
+                             head: str = REMOTE_EXECUTOR_UNSUPPORTED_HEAD) -> CliError:
     """跨设备任务的执行方不能接手时的说明（§105.11 F2、第二轮 R1/P2-R1）：只在已核实时给发起方改派到本会话的命令。
+
+    §106.4 起只在两种情形用到：执行设备上、发起设备是旧版本（目录没有 adoptExecutor，文字保持原样）；发起设备上、
+    当前交接的执行方在别的设备（head 换成 REMOTE_EXECUTOR_ELSEWHERE_HEAD）。
 
     三条同时成立才给 `retry <完整ID> --force [--device 设备] --to 本会话`：当前工作确是可改派的交接（_fed_reroutable_work，
     镜像以 checkpoint 为准）；本会话能收件（与发起设备目录的 inbox 判据一致，再加本机投递判据）；命令按真实 parser 成立
@@ -2210,7 +2246,6 @@ def _remote_executor_refusal(rt: FedRuntime, task: FedTask, me: Endpoint) -> Cli
     """
     from .federation.codec import is_slug  # layout: allow 联邦按需加载
     cmd = command_name()
-    head = "跨设备任务的执行方本轮不能接手"
     work = _fed_reroutable_work(rt, task)
     if work is not None and _can_receive(me):
         route = f"--to {full_id_token(me.ref)}"
@@ -2228,11 +2263,81 @@ def _remote_executor_refusal(rt: FedRuntime, task: FedTask, me: Endpoint) -> Cli
     return CliError("adopt_remote_executor_unsupported", message=message)
 
 
+def _fed_authority_ref(rt: FedRuntime, task: FedTask) -> str:
+    """镜像上可照抄命令里的任务引用：完整 ID 加 `--origin-device <发起设备>`（登记名是 slug 用名，否则完整 deviceId）。"""
+    from .federation import commands as fed  # layout: allow 联邦按需加载
+    from .federation.codec import is_slug  # layout: allow 联邦按需加载
+    name = fed.device_name(rt, task.authority_device)
+    return f"{task.task_id} --origin-device {name if is_slug(name) else task.authority_device}"
+
+
+def _fed_mirror_adopt_executor(args: argparse.Namespace, me: Endpoint, state: Callable[[EndpointRef], str],
+                               rt: FedRuntime, task: FedTask, *, me_class: str | None) -> int:
+    """执行设备上的新会话接手执行方（§106.4 第 1 条）：前置检查照本机接手执行方，通过后提交接手请求（report 信封，
+    种类 adopt），由发起设备重核后开新的一次交接给本会话。发起设备已声明 adoptExecutor 由调用方判过。
+
+    - 当前工作是本设备上可改派的交接（_fed_reroutable_work，以 checkpoint 为准）；本会话不是它；本会话能收件；
+    - 原执行会话按本设备的发现判在不在，仍在（含发现不全）时报 adopt_original_present，加 --force 才继续；
+    - 任务已暂停时照常提交，输出另说新交接要等发起方恢复才送到（是否恢复是发起方的决定）。
+    """
+    from .federation import commands as fed  # layout: allow 联邦按需加载
+    from .federation import mirror as fed_mirror  # layout: allow 联邦按需加载
+    cmd = command_name()
+    ref = _fed_authority_ref(rt, task)
+    work = _fed_reroutable_work(rt, task)
+    fed_work = fed_mirror.current_local_attempt(rt.store, rt.ident, task) if work is not None else None
+    if work is None or fed_work is None or fed_work.seq != work.seq:
+        raise CliError("adopt_nothing", message=(f"没有可接手的执行方：本设备上没有可改派的交接（{_fed_phase_text(rt, task)}）；"
+                                                 f"用 {cmd} status {ref} 查看现状"))
+    frozen = fed_mirror.report_frozen(rt.store, rt.ident, fed_work)
+    if frozen == "attempt_report_finalized":
+        # 终态汇报已被采纳（裁决乱序到达时镜像的工作投影可能还停在前一步）：工作已结束，不需要接（§106 复核后小修 P3-02）
+        raise CliError("adopt_nothing", message=(f"没有可接手的执行方：原执行方的终态汇报已被采纳，这项工作已结束"
+                                                 f"（{cmd} status {ref} 查看）"))
+    if frozen is not None:
+        # 原执行方已交终态汇报、发起设备还没确认（源端终态冻结）：接手请求必被拒，也不需要接（§106 审计 A3）
+        raise CliError("adopt_nothing", message=(f"没有可接手的执行方：原执行方已交终态汇报，正等发起设备确认，不需要接手"
+                                                 f"（裁决回来后用 {cmd} status {ref} 查看）"))
+    original = work.target
+    if original.same_session(me.ref):
+        raise CliError("adopt_nothing", message=adopt_nothing_text([(adopt.EXECUTOR, "executor_is_me", work)]))
+    if not _can_receive(me):
+        raise CliError("adopt_requires_inbox")
+    original_state = state(original)
+    present = original_state != adopt.ABSENT
+    if present and not args.force:
+        raise CliError("adopt_original_present", EXIT_REJECTED, message=adopt_present_text(
+            [(adopt.EXECUTOR, NO_NAMES.text(original), original_state)], ref=ref, federated=True))
+    to, result = fed.request_executor_adopt(rt, task, fed_work, me, forced=present, caller_class=me_class)
+    missing = _fed_relay_missing(rt)
+    if args.json:
+        document = fed.task_document(rt, rt.store.get_task(task.authority_device, task.task_id) or task,
+                                     now=int(time.time() * 1000))
+        document.update(ok=True, scope="federation", command="adopt", retargeted=0, adopted={
+            "role": adopt.EXECUTOR, "from": full_id_token(original), "forced": present, "attempt": work.seq,
+            "pending": True, "reportNo": result.report_no, "to": full_id_token(to.local or me.ref)})
+        document["notes"] = ["relay_not_running"] if missing else []
+        _print_json(document)
+    else:
+        how = "仍在线，已按 --force 强接" if present else "已不在"
+        print(f"已提交接手请求：跨设备任务 {short(task.task_id)} 第 {work.seq} 次尝试（原执行方 {NO_NAMES.text(original)} {how}）")
+        # 新尝试的序号由发起设备分配（中间的回执、提醒也占序号），这里不预报具体是第几次
+        print("等待发起设备确认；确认后你会收到新开的一次交接（正文同原任务），照它的页脚汇报；"
+              f"未被采纳时会收到一条说明原因的告知（{cmd} status {ref} 也能查看）")
+        if task.paused:
+            print("注意：任务已被发起方暂停，新开的交接要等发起方恢复后才会送到")
+    return EXIT_UNAVAILABLE if missing else EXIT_OK
+
+
 def _fed_adopt(args: argparse.Namespace, me: Endpoint, state: Callable[[EndpointRef], str], rt: FedRuntime,
                task: FedTask, *, me_class: str | None = None) -> int:
-    """跨设备任务的接手（§105.3）：只能在权威设备上接发起方；执行方跨设备换会话要改联邦汇报协议，本轮报
-    adopt_remote_executor_unsupported，说明里给发起方带设备路由的 retry --force 命令（_remote_executor_refusal）。
-    远端端点在不在本机判不了，按「在」。"""
+    """跨设备任务的接手（§105.3、§106.4）：发起方只能在发起设备上接；执行方在执行设备上接，会新开一次尝试。
+
+    - 镜像（执行设备）：`--as origin` 报 adopt_nothing（origin_elsewhere）；发起设备目录声明了 adoptExecutor 时提交接手
+      请求（_fed_mirror_adopt_executor），否则退回 adopt_remote_executor_unsupported 与改派说明（文字不变）。
+    - 权威端：发起方照 §105.3；执行方在本设备时同一个权威端改派函数直接开新尝试给本会话，执行方在别的设备时
+      说明要在执行设备上接。远端端点在不在本机判不了，按「在」。
+    """
     from .federation import authority as fed_authority  # layout: allow 联邦按需加载
     from .federation import commands as fed  # layout: allow 联邦按需加载
     from .federation.views import is_display_only, model_attempts, model_task  # layout: allow 联邦按需加载
@@ -2240,15 +2345,28 @@ def _fed_adopt(args: argparse.Namespace, me: Endpoint, state: Callable[[Endpoint
         if task.finished:
             raise CliError("task_finished")
         if not task.is_authority:
-            # 镜像：发起方在发起设备上，这台设备接不了；执行方本轮不支持
+            # 镜像：发起方在发起设备上，这台设备接不了；执行方要发起设备认接手请求
             if args.as_role == adopt.ORIGIN:
                 raise CliError("adopt_nothing", message=adopt_nothing_text([(adopt.ORIGIN, "origin_elsewhere", None)]))
-            raise _remote_executor_refusal(rt, task, me)
+            if not fed.authority_supports_adopt(rt, task):
+                raise _remote_executor_refusal(rt, task, me)
+            return _fed_mirror_adopt_executor(args, me, state, rt, task, me_class=me_class)
         if args.as_role == adopt.EXECUTOR:
-            raise _remote_executor_refusal(rt, task, me)
+            # 写明接执行方、而当前工作的目标在别的设备：要在执行设备上接（§106.4），不论 A 是否已有它的投递证据
+            work_now = next((item for item in rt.store.attempts(task.authority_device, task.task_id)
+                             if item.seq == task.current_work_seq and item.role != Role.NOTICE.value), None)
+            if work_now is not None and work_now.target_device != rt.ident.device_id:
+                if work_now.role == Role.REVIEW.value:
+                    # 当前尝试是别的设备上的复核：一句话说清，不用「执行方在别的设备上」的首句（§106 审计 B9）
+                    raise CliError("adopt_nothing", message=(
+                        f"没有可接手的执行方：当前尝试是复核，复核方不接手；请发起方用 {command_name()} status "
+                        f"{fed_authority.command_ref(rt.ident, task.task_id)} 查看现状后决定"))
+                raise _remote_executor_refusal(rt, task, me, head=REMOTE_EXECUTOR_ELSEWHERE_HEAD)
         # 远端端点在不在本机判不了：按在线处理，说明里写「在别的设备上」
         fed_state: Callable[[EndpointRef], str] = lambda ref: "remote" if is_display_only(ref) else state(ref)  # noqa: E731
         fed_present: adopt.Presence = lambda ref: fed_state(ref) != adopt.ABSENT  # noqa: E731
+        outcome = None
+        moved = 0
         with rt.store.transaction():
             current = rt.store.get_task(task.authority_device, task.task_id) or task
             if current.finished:
@@ -2256,10 +2374,14 @@ def _fed_adopt(args: argparse.Namespace, me: Endpoint, state: Callable[[Endpoint
             view_task = model_task(current)
             view_attempts = model_attempts(rt.store.attempts(current.authority_device, current.task_id))
             found = adopt.candidates(view_task, view_attempts, me.ref, present=fed_present)
+            # 执行方在别的设备上：本会话照做也接不了（要在执行设备上接，§106.4）；本会话没有收件通道同样不给强接命令
+            work = next((item for item in found if item.role == adopt.EXECUTOR), None)
+            remote_work = work is not None and work.attempt is not None and is_display_only(work.attempt.target)
+            blocked = ({adopt.EXECUTOR: "remote_executor"} if remote_work
+                       else {} if _can_receive(me) else {adopt.EXECUTOR: "no_inbox"})
             try:
                 chosen = adopt.choose(found, wanted=args.as_role, force=args.force)
             except adopt.AdoptError as error:
-                # 跨设备任务的执行方接不了：说明里不给接执行方的强接命令（照做会报 adopt_remote_executor_unsupported）
                 current_fed = next((item for item in rt.store.attempts(current.authority_device, current.task_id)
                                     if item.seq == current.current_work_seq and item.role == Role.REVIEW.value), None)
                 reviewer = None
@@ -2268,19 +2390,36 @@ def _fed_adopt(args: argparse.Namespace, me: Endpoint, state: Callable[[Endpoint
                                 else _fed_session_text(rt, current_fed.target.remote))
                 raise _adopt_refusal(error, view_task, view_attempts, args.as_role, found=found, state=fed_state,
                                      ref=fed_authority.command_ref(rt.ident, current.task_id),
-                                     blocked={adopt.EXECUTOR: "remote_executor"}, reviewer=reviewer,
-                                     federated=True) from error
-            if chosen.role != adopt.ORIGIN:
-                raise _remote_executor_refusal(rt, task, me)
-            adopted, moved = fed.adopt_origin(rt, current, me.ref, forced=chosen.present, origin_class=me_class)
-        started = _start_worker() if moved else True
+                                     blocked=blocked, reviewer=reviewer, federated=True) from error
+            if chosen.role == adopt.EXECUTOR:
+                assert chosen.attempt is not None  # 执行方候选一定带着它的工作尝试
+                if remote_work:
+                    raise _remote_executor_refusal(rt, task, me, head=REMOTE_EXECUTOR_ELSEWHERE_HEAD)
+                if not _can_receive(me):
+                    raise CliError("adopt_requires_inbox")
+                # 发起设备本机的执行方（§106.4 第 3 条）：与接手请求同一个权威端改派函数，开新的一次交接给本会话
+                outcome = fed.adopt_executor_here(rt, current, chosen.attempt.seq, me, forced=chosen.present)
+                adopted = outcome.task
+            else:
+                adopted, moved = fed.adopt_origin(rt, current, me.ref, forced=chosen.present, origin_class=me_class)
+        started = _start_worker() if moved or outcome is not None else True
         missing = _fed_relay_missing(rt)
         if args.json:
             document = fed.task_document(rt, adopted, now=int(time.time() * 1000))
-            document.update(ok=True, scope="federation", command="adopt", retargeted=moved,
-                            adopted={"role": chosen.role, "from": full_id_token(chosen.original),
-                                     "forced": chosen.present})
+            detail: dict[str, object] = {"role": chosen.role, "from": full_id_token(chosen.original),
+                                         "forced": chosen.present}
+            if outcome is not None:
+                detail.update(attempt=outcome.attempt.seq, previousAttempt=outcome.previous.seq)
+            document.update(ok=True, scope="federation", command="adopt", retargeted=moved, adopted=detail)
             _print_json(document)
+        elif outcome is not None:
+            how = "仍在线，已按 --force 强接" if chosen.present else "已不在"
+            print(f"已接手执行方：已开第 {outcome.attempt.seq} 次尝试给本会话（跨设备任务 {short(task.task_id)}，"
+                  f"原执行方 {NO_NAMES.text(chosen.original)} {how}）")
+            print("新开的交接（正文同原任务）稍后送到本会话，照它的页脚汇报；第 "
+                  f"{outcome.previous.seq} 次尝试不再汇报")
+            if adopted.paused:
+                print("注意：任务已被发起方暂停，新开的交接要等发起方恢复后才会送到")
         else:
             how = "仍在线，已按 --force 强接" if chosen.present else "已不在"
             print(f"已接手发起方：跨设备任务 {short(task.task_id)}（原发起方 {NO_NAMES.text(chosen.original)} {how}）")
@@ -2425,10 +2564,33 @@ def cmd_todo(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _fed_executor_report_pending(rt: FedRuntime, task: FedTask) -> bool:
+    """镜像上原执行方已为当前尝试交了终态汇报、发起设备还没确认（mirror.report_frozen，源端终态冻结）：这时执行方不可接手，
+    todo「可接手」、--orphaned 与 adopt 共用这一判定；裁决回来后按当时的资格重判（§106 审计 A3）。"""
+    from .federation import mirror as fed_mirror  # layout: allow 联邦按需加载
+    attempt = fed_mirror.current_local_attempt(rt.store, rt.ident, task)
+    return attempt is not None and fed_mirror.report_frozen(rt.store, rt.ident, attempt) is not None
+
+
+def _fed_mirror_adopt_item(rt: FedRuntime, task: FedTask, me: EndpointRef, cmd: str,
+                           presence: adopt.Presence) -> TodoItem | None:
+    """镜像上的「可接手」（§106.4）：发起设备声明了 adoptExecutor，本设备上的当前交接可改派（以 checkpoint 为准），
+    本会话所在进程收过它而原会话已不在；判定与本机 adopt.todo_item 同一份，只提示执行方。"""
+    from .federation import commands as fed  # layout: allow 联邦按需加载
+    from .federation.views import is_display_only, model_attempts, model_task  # layout: allow 联邦按需加载
+    if (not fed.authority_supports_adopt(rt, task) or _fed_reroutable_work(rt, task) is None
+            or _fed_executor_report_pending(rt, task)):
+        return None
+    return adopt.todo_item(model_task(task), model_attempts(fed.display_attempts(rt, task)), me, command=cmd,
+                           scope="federation", command_ref=_fed_authority_ref(rt, task), roles=(adopt.EXECUTOR,),
+                           present=lambda ref: is_display_only(ref) or presence(ref))
+
+
 def _fed_todo(me: EndpointRef, now: float, cmd: str, *, presence: adopt.Presence | None = None) -> list[TodoItem] | None:
     """todo 的联邦部分：未配置为 []；库读不了为 None。A 上的权威任务按本机同一判定，镜像只看发给本会话的汇报项。
 
-    「可接手」（§105.4）只看本设备是权威端时的发起方：执行方跨设备接手本轮不做；远端端点按「在」。"""
+    「可接手」（§105.4、§106.4）：权威端照本机判发起方与本设备上的执行方；镜像只判本设备上的执行方，且发起设备要声明
+    adoptExecutor（_fed_mirror_adopt_item）。远端端点按「在」。"""
     root = state_dir()
     if not _fed_configured(root):
         return []
@@ -2454,12 +2616,17 @@ def _fed_todo(me: EndpointRef, now: float, cmd: str, *, presence: adopt.Presence
                                         command_ref=reference))
                 if presence is not None:
                     present = presence
+                    # 执行方在别的设备时它的原会话是显示引用、按「在」，也对不上本进程，不会命中（要在执行设备上接）
                     adoptable = adopt.todo_item(view_task, view_attempts, me, command=cmd, scope="federation",
-                                                command_ref=reference, roles=(adopt.ORIGIN,),
+                                                command_ref=reference, roles=adopt.ROLES,
                                                 present=lambda ref: is_display_only(ref) or present(ref))
                     if adoptable is not None:
                         items.append(adoptable)
                 continue
+            if presence is not None and rt.config.enabled:
+                adoptable = _fed_mirror_adopt_item(rt, task, me, cmd, presence)
+                if adoptable is not None:
+                    items.append(adoptable)
             work = mirror.local_report_target(rt.store, rt.ident, task) if rt.config.enabled else None
             local = mirror.local_binding(work) if work is not None else None
             if work is None or local is None or not local.same_session(me):
@@ -2879,10 +3046,17 @@ def _fed_task_list(include_finished: bool, now: float, wanted: TaskFilter | None
 
 
 def _fed_orphaned(rt: FedRuntime, task: FedTask, presence: adopt.Presence) -> bool:
-    """联邦任务的 --orphaned（§105.3）：权威端按本机同一判定；远端端点的显示引用一律按「在」（本机判不了）。"""
-    if not task.is_authority:
-        return False
+    """联邦任务的 --orphaned（§105.3、§106.4）：权威端按本机同一判定；远端端点的显示引用一律按「在」（本机判不了）。
+
+    镜像只看本设备上可改派的当前交接（发起设备声明了 adoptExecutor 时才可在这里接手）：它的执行会话已不在就算。"""
     from .federation.views import is_display_only, model_attempts, model_task  # layout: allow 联邦按需加载
+    if not task.is_authority:
+        from .federation import commands as fed  # layout: allow 联邦按需加载
+        if task.finished or not fed.authority_supports_adopt(rt, task):
+            return False
+        work = _fed_reroutable_work(rt, task)
+        return (work is not None and not is_display_only(work.target) and not presence(work.target)
+                and not _fed_executor_report_pending(rt, task))
     return adopt.orphaned(model_task(task), model_attempts(rt.store.attempts(task.authority_device, task.task_id)),
                           present=lambda ref: is_display_only(ref) or presence(ref))
 
@@ -2890,6 +3064,14 @@ def _fed_orphaned(rt: FedRuntime, task: FedTask, presence: adopt.Presence) -> bo
 def _fed_status(args: argparse.Namespace, rt: FedRuntime, task: FedTask) -> int:
     from .federation import commands as fed  # layout: allow 联邦按需加载
     try:
+        if getattr(args, "result", False):
+            # 只看最新结果（§106.2），与本机同一形状
+            if args.json:
+                _print_json(latest_result.document(task.task_id, fed.latest_result(rt, task)))
+            else:
+                for line in fed.result_lines(rt, task):
+                    print(line)
+            return EXIT_OK
         now_ms = int(time.time() * 1000)
         follows = task.state.get("follows")
         relations, followed_by = _follow_links(task.task_id, follows if isinstance(follows, str) else None,
@@ -3008,13 +3190,14 @@ def _fed_control(args: argparse.Namespace, action: str, rt: FedRuntime, task: Fe
     return EXIT_UNAVAILABLE if missing else EXIT_OK
 
 
-def _fed_finish(args: argparse.Namespace, state: str, rt: FedRuntime, task: FedTask) -> int:
-    """accept/close：发起设备本机写终态与结束回执；对方离线不阻塞决定。"""
+def _fed_finish(args: argparse.Namespace, state: str, rt: FedRuntime, task: FedTask, *, note: str | None = None) -> int:
+    """accept/close：发起设备本机写终态与结束回执；对方离线不阻塞决定。note 是验收结论（§106.1，只随 accept）。"""
     from .federation import commands as fed  # layout: allow 联邦按需加载
     try:
         caller = identify_caller(discover())
         outcome = fed.finish(rt, task, state, caller=caller, caller_class=permission_class(caller),
-                             reason=getattr(args, "reason", None), force=bool(getattr(args, "force", False)))
+                             reason=getattr(args, "reason", None), force=bool(getattr(args, "force", False)),
+                             note=note if state == ACCEPTED else None)
         if any(item.target_device == rt.ident.device_id for item in outcome.closures):
             _start_worker()
         missing = _fed_relay_missing(rt)
@@ -3213,13 +3396,14 @@ def build_parser(*, include_alias: bool = False) -> argparse.ArgumentParser:
                       help="目标：provider@原生会话名、provider@id:<至少 8 位前缀或完整 ID>，或完整会话 ID")
     send.add_argument("-m", "--message", help="任务内容；- 表示从标准输入读取")
     send.add_argument("--file", help="从文件读取任务内容")
-    send.add_argument("--title", help="任务标题（默认取内容第一行）")
+    send.add_argument("--title", help="任务标题（默认取内容第一行；超过 60 字截断）")
     send.add_argument("--ref", action="append", default=[], help="附带引用文件（记录 sha256）")
     send.add_argument("--review-by", help="完成后自动交给该会话复核")
     send.add_argument("--device", help="目标所在的设备（登记名或完整设备 ID）；不给则是本机会话")
     send.add_argument("--review-device", help="复核方所在设备（缺省本机；只能是本机或目标设备）")
     send.add_argument("--allow-shared", action="store_true", help="允许投递到被多个进程加载的 thread")
-    send.add_argument("--no-wait", action="store_true", help="不等待首次投递结果")
+    send.add_argument("--no-wait", action="store_true",
+                      help=f"不等待首次投递结果（默认最多等 {SEND_WAIT_SECONDS:.0f} 秒看首投是否送达）")
     send.add_argument("--no-notify", action="store_true", help="对方交结果后不回推通知发起会话")
     send.add_argument("--follows", metavar="TASK",
                       help="承接的旧任务（任务 ID 或唯一前缀）；只在本机记关联，不进消息，接收方需要时请写在正文里")
@@ -3229,7 +3413,7 @@ def build_parser(*, include_alias: bool = False) -> argparse.ArgumentParser:
                       help="定时发出：1m～24h 后才投递（如 30m、2h）；到点前可 cancel，命令不等首投")
     send.add_argument("--expect", metavar="DUR",
                       help="对方多久没汇报算沉默（5m～24h，缺省 30m）：满了提醒发起方一次；长任务用 --progress 保活")
-    send.add_argument("--json", action="store_true")
+    send.add_argument("--json", action="store_true", help="成功时输出结构化结果（任务 ID、首投状态等）")
     send.set_defaults(handler=cmd_send)
 
     remind = commands.add_parser(
@@ -3260,14 +3444,18 @@ def build_parser(*, include_alias: bool = False) -> argparse.ArgumentParser:
     tasks.add_argument("--since", help="最近活动不早于：<正整数>m/h/d（相对现在）或 YYYY-MM-DD（本机时区 0 点）")
     tasks.add_argument("--grep", help="标题或任务正文含该文字（不区分大小写的字面子串，不是正则）")
     tasks.add_argument("--orphaned", action="store_true",
-                       help="只看发起会话或当前执行会话已不在的未结束任务（可用 adopt 接手；与其他筛选同时用为「且」）")
+                       help="只看发起会话或当前执行会话已不在的未结束任务（可用 adopt 接手；跨设备任务的发起方在发起设备上"
+                            "列出，执行方在执行设备上列出；与其他筛选同时用为「且」）")
     tasks.add_argument("--json", action="store_true")
     tasks.set_defaults(handler=cmd_tasks)
 
     status = commands.add_parser("status", help="查看任务详情")
     status.add_argument("task")
     status.add_argument("--origin-device", help="跨设备任务的发起设备（登记名或完整设备 ID）")
-    status.add_argument("--body", action="store_true", help="显示任务正文")
+    shown = status.add_mutually_exclusive_group()
+    shown.add_argument("--body", action="store_true", help="显示任务正文")
+    shown.add_argument("--result", action="store_true",
+                       help="只看最新一份结果、受阻、失败或复核汇报（说明可以为空）：说明全文、附件与提交；没有时输出「还没有结果」")
     status.add_argument("--json", action="store_true")
     status.set_defaults(handler=cmd_status)
 
@@ -3302,11 +3490,12 @@ def build_parser(*, include_alias: bool = False) -> argparse.ArgumentParser:
     report.set_defaults(handler=cmd_report)
 
     wait = commands.add_parser("wait", help="等待任务到达某个阶段")
-    wait.add_argument("task")
-    wait.add_argument("--origin-device", help="跨设备任务的发起设备")
-    wait.add_argument("--until", choices=("sent", "ack", "result"), default="result")
-    wait.add_argument("--timeout", type=float, default=3600.0)
-    wait.add_argument("--json", action="store_true")
+    wait.add_argument("task", help="任务 ID（完整 ID 或唯一前缀）")
+    wait.add_argument("--origin-device", help="跨设备任务的发起设备（登记名或完整设备 ID）")
+    wait.add_argument("--until", choices=("sent", "ack", "result"), default="result",
+                      help="等到哪一步：sent 已交出、ack 对方已开始处理、result 有结果或需处理（默认 result）")
+    wait.add_argument("--timeout", type=float, default=3600.0, help="最多等多少秒（默认 3600）")
+    wait.add_argument("--json", action="store_true", help="到达时输出任务文档（JSON）；超时不输出，只看退出码")
     wait.set_defaults(handler=cmd_wait)
 
     for name, handler, text in (
@@ -3324,6 +3513,9 @@ def build_parser(*, include_alias: bool = False) -> argparse.ArgumentParser:
     accept.add_argument("task")
     accept.add_argument("--origin-device", help="跨设备任务的发起设备")
     accept.add_argument("--force", action="store_true", help="没有待验收结果时也标记验收")
+    accept.add_argument("--note", help=f"验收结论（上限 {MAX_NOTE_CHARS} 字，超长报错；- 表示从标准输入读取）；"
+                                       "写进结束回执，执行方与复核方都会看到")
+    accept.add_argument("--note-file", help="从文件读取验收结论（与 --note 二选一）")
     accept.add_argument("--json", action="store_true", help="成功与失败都输出结构化结果（供界面调用）")
     accept.set_defaults(handler=cmd_accept, json_errors=True)
 
@@ -3342,16 +3534,17 @@ def build_parser(*, include_alias: bool = False) -> argparse.ArgumentParser:
     withdraw.set_defaults(handler=cmd_withdraw, json_errors=True)
 
     retry = commands.add_parser("retry", help="重发未送达的消息，或把意见交回返工")
-    retry.add_argument("task")
-    retry.add_argument("--origin-device", help="跨设备任务的发起设备")
-    retry.add_argument("--to", help="改派到其他会话")
+    retry.add_argument("task", help="任务 ID（完整 ID 或唯一前缀）")
+    retry.add_argument("--origin-device", help="跨设备任务的发起设备（登记名或完整设备 ID；页脚与提示里已给出）")
+    retry.add_argument("--to", help="改派到其他会话：provider@原生会话名、provider@id:<至少 8 位前缀或完整 ID>，或完整会话 ID"
+                                    "（跨设备目标另加 --device，写法照抄 peers --all-devices 的 target=）")
     retry.add_argument("--device", help="改派目标所在设备（跨设备任务；与 --to 一起用）")
     retry.add_argument("-m", "--message", help="补充说明或返工要求；- 表示从标准输入读取（不给 -m 时不读标准输入）")
     retry.add_argument("--file", help="从文件读取补充说明或返工要求（与 -m 二选一）")
     retry.add_argument("--ref", action="append", default=[],
                        help="追加引用文件（记录 sha256；接在原有附件之后，合计上限 16 个）")
     retry.add_argument("--force", action="store_true", help="上一条可能已送达时仍重发")
-    retry.add_argument("--allow-shared", action="store_true")
+    retry.add_argument("--allow-shared", action="store_true", help="允许投递到被多个进程加载的 thread（同 send）")
     retry.add_argument("--json", action="store_true", help="成功与失败都输出结构化结果")
     retry.set_defaults(handler=cmd_retry, json_errors=True)
 
@@ -3373,10 +3566,10 @@ def build_parser(*, include_alias: bool = False) -> argparse.ArgumentParser:
         help="原会话换了 ID（/clear、/new）或已退出时，由本会话接手发起方或执行方",
         description=("由调用会话接手任务的发起方（收回执、验收）或当前执行方（汇报）。原会话仍在线时默认拒绝，"
                      "加 --force 强接；两种角色都可接时用 --as 指定。复核方不接，用 retry --to 改派；"
-                     "跨设备任务只能在发起设备上接发起方。"),
+                     "跨设备任务：发起方只能在发起设备上接；执行方可以在执行设备上接（发起设备是新版本时），会新开一次尝试。"),
     )
     adopt_parser.add_argument("task")
-    adopt_parser.add_argument("--origin-device", help="跨设备任务的发起设备（只能在发起设备上接发起方）")
+    adopt_parser.add_argument("--origin-device", help="跨设备任务的发起设备（发起方在发起设备上接；执行方在执行设备上接时带它）")
     adopt_parser.add_argument("--as", dest="as_role", choices=adopt.ROLES, help="接手哪种角色：origin 发起方、executor 执行方")
     adopt_parser.add_argument("--force", action="store_true", help="原会话仍在线时也接手（记一条事件）")
     adopt_parser.add_argument("--json", action="store_true", help="成功与失败都输出结构化结果")

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import re
 
 from .model import (
+    ADOPT_REJECTED_OPTION,
     DEFINITELY_UNDELIVERED,
     NOTICE_KIND_OPTION,
     REMINDER_OPTION,
@@ -41,6 +42,17 @@ ACTION_NOTE_UNDELIVERED = "需要你做：补充没有送到，决定是否重�
 ACTION_QUESTION = "需要你做：回答对方的问题"
 ACTION_RECEIPT = "需要你做：处理对方的汇报"  # 没有 receiptOf 的旧回执
 ACTION_FALLBACK = "需要你做：按下文处理"  # 认不出的 notice 类别（例如更新版本的发起设备将来新增的）
+# 接手请求被发起设备拒绝（§106.4）：发给提出请求的新会话，原因按闭集码写人话；告知正文首行用同一份文字
+ACTION_ADOPT_REJECTED = "需要你做：接手请求被发起设备拒绝（{reason}）"
+ADOPT_REJECTED_TEXTS = {
+    "stale_attempt": "这次尝试已不是当前工作",
+    "task_finished": "任务已结束",
+    "adopt_not_reassignable": "当前工作不是可改派的交接",
+    "target_no_inbox": "本会话没有收件通道",
+    "capacity_attempts": "这项任务的交接次数已满",
+    "capacity_pending": "发起设备排队中的消息过多",
+}
+ADOPT_REJECTED_UNKNOWN = "原因见下文"  # 更新版本的发起设备将来新增的原因码
 RECEIPT_ACTIONS = {
     "result": "需要你做：验收或返工",
     "approve": "需要你做：验收或返工",
@@ -111,6 +123,10 @@ def action_line(attempt: Attempt, body: str | None = None) -> str:
         return ACTION_NOTE
     if attempt.is_nudge:
         return ACTION_NUDGE
+    rejected = attempt.options.get(ADOPT_REJECTED_OPTION)
+    if isinstance(rejected, str):
+        line = ACTION_ADOPT_REJECTED.format(reason=ADOPT_REJECTED_TEXTS.get(rejected, ADOPT_REJECTED_UNKNOWN))
+        return line + NEXT_STEP_SUFFIX if _has_next_step(text) else line
     token = attempt.options.get(REMINDER_OPTION)
     kind = attempt.options.get(NOTICE_KIND_OPTION)
     if attempt.is_silent_reminder:

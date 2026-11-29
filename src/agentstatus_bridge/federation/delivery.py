@@ -498,6 +498,8 @@ class FederationDispatcher:
             name = "AgentStatus 协作桥（结束回执）"
         elif attempt.is_fyi:
             name = "AgentStatus 协作桥（告知）"
+        elif attempt.is_adopt_rejection:
+            name = "AgentStatus 协作桥（接手请求）"  # §106.4：拒绝告知以桥的名义发给提出请求的会话
         else:
             name = "AgentStatus 协作桥（用户）"
         note_work = self._note_work(task, attempt)  # 不是补充消息时为 None；优先级与 steer 共用

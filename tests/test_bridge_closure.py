@@ -154,6 +154,78 @@ class ClosureCliTests(unittest.TestCase):
         self.assertEqual((code, "task_finished" in err), (cli.EXIT_REJECTED, True))
         self.assertEqual(len(self.closures(task_id)), 2)
 
+    # ---- 验收结论（DESIGN §106.1）----
+
+    NOTE = "结论：可以合入\n第二行补充 NOTE-106-1"
+
+    def test_accept_note_goes_to_both_closure_receipts_and_status_but_not_summary(self) -> None:
+        task_id = self.review_flow()
+        code, out, err = self.run_cli("accept", task_id, "--note", f"  {self.NOTE}  ", "--json")
+        self.assertEqual(code, cli.EXIT_OK, err)
+        self.assertEqual(set(json.loads(out)), {"ok", "id", "phase", "closure"})  # accept --json 键集照旧
+        closures = self.closures(task_id)
+        self.assertEqual(len(closures), 2)
+        for item in closures:  # 执行方与复核方都看到验收时说了什么（有意）
+            self.assertEqual(
+                item.body,
+                "状态同步：任务「实现 X」已由 codex@lead 验收，协作结束。这不代表已部署或用户实机验收。"
+                f"不需要 {CMD} report，也不用再给发起方发消息。\n验收结论：{self.NOTE}",
+            )
+        accepted = [event for event in self.events(task_id) if event["kind"] == "accepted"]
+        self.assertEqual([event["detail"] for event in accepted], [{"note": self.NOTE}])  # 去掉首尾空白后存下
+        code, out, err = self.run_cli("status", task_id)
+        self.assertEqual(code, cli.EXIT_OK, err)
+        rows = out.splitlines()
+        self.assertTrue(rows[0].endswith("已完成：已验收"), rows[0])
+        self.assertEqual(rows[1], "验收结论：结论：可以合入")  # 紧跟「已验收」那一行
+        self.assertEqual(rows[2], "第二行补充 NOTE-106-1")
+        self.assertEqual(out.count("NOTE-106-1"), 1, out)  # §106 审计 B7：时间线的「验收」一行不再重复结论
+        code, out, err = self.run_cli("status", task_id, "--json")
+        self.assertEqual(json.loads(out)["acceptNote"], self.NOTE)
+        # 负面：结论不进摘要
+        with self.store() as store:
+            summary.publish(store, self.state, force=True)
+        self.assertNotIn("NOTE-106-1", (self.state / summary.SUMMARY_NAME).read_text(encoding="utf-8"))
+
+    def test_accept_without_note_keeps_the_old_body_and_has_no_key(self) -> None:
+        task_id = self.send()
+        self.deliver(task_id)
+        self.assertEqual(self.run_cli("accept", task_id, "--force", "--note", "   ")[0], cli.EXIT_OK)
+        (closure,) = self.closures(task_id)
+        self.assertNotIn("验收结论", closure.body)
+        self.assertEqual([event["detail"] for event in self.events(task_id) if event["kind"] == "accepted"], [{}])
+        self.assertNotIn("acceptNote", json.loads(self.run_cli("status", task_id, "--json")[1]))
+        self.assertNotIn("验收结论", self.run_cli("status", task_id)[1])
+
+    def test_close_reason_does_not_become_an_accept_note(self) -> None:
+        task_id = self.send()
+        self.deliver(task_id)
+        self.assertEqual(self.run_cli("close", task_id, "--reason", "不要了")[0], cli.EXIT_OK)
+        self.assertNotIn("acceptNote", json.loads(self.run_cli("status", task_id, "--json")[1]))
+        with self.assertRaises(SystemExit) as parsed:  # close 没有 --note（argparse 报错退出 2）
+            self.run_cli("close", task_id, "--note", "x")
+        self.assertEqual(parsed.exception.code, 2)
+
+    def test_accept_note_input_rules_reject_before_any_write(self) -> None:
+        task_id = self.send()
+        self.deliver(task_id)
+        note_file = Path(self._tmp.name) / "note.txt"
+        cases = (
+            (("--note", "很" * 4001), "note_too_large"),
+            (("--note", "x", "--note-file", str(note_file)), "note_and_file_conflict"),
+        )
+        note_file.write_text("x", encoding="utf-8")
+        for extra, code_name in cases:
+            with self.subTest(code=code_name):
+                code, _, err = self.run_cli("accept", task_id, "--force", *extra)
+                self.assertEqual((code, f"[{code_name}]" in err), (cli.EXIT_REJECTED, True), err)
+                self.assertIsNone(self.task(task_id).accepted_at)
+                self.assertEqual(self.closures(task_id), [])
+        note_file.write_text(f"{self.NOTE}\n", encoding="utf-8")
+        self.assertEqual(self.run_cli("accept", task_id, "--force", "--note-file", str(note_file))[0], cli.EXIT_OK)
+        (closure,) = self.closures(task_id)
+        self.assertTrue(closure.body.endswith(f"验收结论：{self.NOTE}"), closure.body)
+
     def test_user_close_notifies_agent_participant_once_with_reason(self) -> None:
         task_id = self.send()
         self.deliver(task_id)
@@ -426,6 +498,10 @@ class RecipientTests(unittest.TestCase):
                 f"状态同步：任务已由 用户 关闭。不需要 {CMD} report，也不用再给发起方发消息。"
             )
         )
+        # 验收结论（§106.1）只随验收另起一行；关闭不带
+        self.assertTrue(closure_body(task, ACCEPTED, decider="用户", reason=None, note="可以").endswith("\n验收结论：可以"))
+        self.assertNotIn("验收结论", closure_body(task, CLOSED, decider="用户", reason=None, note="可以"))
+        self.assertNotIn("验收结论", closure_body(task, ACCEPTED, decider="用户", reason=None, note=" "))
         long_reason = closure_body(task, CLOSED, decider="用户", reason="很" * 1000)
         self.assertIn("（原因：" + "很" * MAX_REASON_CHARS + "）。", long_reason)
         self.assertNotIn("很" * (MAX_REASON_CHARS + 1), long_reason)
@@ -529,6 +605,32 @@ class ClosureDispatchTests(unittest.TestCase):
         finished = self.store.get_task(task.id)
         assert finished is not None
         self.assertTrue(finished.accepted_at is not None and finished.closed_at is None)
+
+    def test_accept_note_is_delivered_but_never_logged(self) -> None:
+        target = ref()
+        self.endpoints = [endpoint(target)]
+        task, attempt = self.store.create_task(
+            title="实现", flow=Flow.HANDOFF, origin=None, origin_class=None, reviewer=None,
+            target=target, body="请实现 X", refs=[], now=self.now,
+        )
+        self.assertTrue(self.store.begin_send(attempt.id, now=self.now, pid=1, start_ticks="1"))
+        self.store.finish_send(attempt.id, delivery=Delivery.QUEUED, reason="codex_queued", provider_ref=None,
+                               detail={}, now=self.now)
+        with self.store.transaction():
+            current = self.store.get_task(task.id)
+            assert current is not None
+            queue_closures(self.store, current, self.store.attempts(task.id), ACCEPTED, now=self.now, decider="用户",
+                           reason=None, sender=None, sender_class="bypass", note="NOTE-106-LOG")
+            self.store.update_task(task.id, now=self.now, event="accepted", detail={"note": "NOTE-106-LOG"},
+                                   accepted_at=self.now)
+        logged: list[tuple[str, object]] = []
+        dispatcher = self.make_dispatcher(self.store)
+        dispatcher.log = lambda event, fields: logged.append((event, dict(fields)))
+        self.run_once(dispatcher)
+        self.assertEqual(len(self.codex.calls), 1)
+        self.assertIn("验收结论：NOTE-106-LOG", self.codex.calls[0][1])
+        self.assertTrue(logged)
+        self.assertNotIn("NOTE-106-LOG", repr(logged))
 
     def test_paused_then_closed_sends_only_the_closure_and_stays_paused(self) -> None:
         target = ref(native="closed-paused")

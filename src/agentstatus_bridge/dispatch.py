@@ -462,7 +462,7 @@ class Dispatcher:
         # 事务内重新判定：检查与写入之间对方可能已经汇报、发起方可能已经 retry；取候选之后有新进展或新交出的补充
         # （进展基准变了）就不催——这次观察到的停下早于新进展，不能作证（§104.12 第 6 条）。比基准（含 progress 事件
         # 序号，§104.13 第 5 条）而不比时刻：同一时刻或时钟回拨的新进展不推后锚点，却照样是新进展。
-        # 领取时的复核仍按时刻（已知限制，见 docs/ab.md）
+        # 领取时的复核仍按时刻（已知限制，见 docs/ab-reference.md「§104 已知限制」）
         with self.store.transaction():
             task = self.store.get_task(task_id)
             if task is None:

@@ -28,6 +28,8 @@ ACCEPTED = "accepted"
 CLOSED = "closed"
 # 容量不足时跳过该接收者；与 report 共用两种容量码（§45.31.4、§83）
 MAX_REASON_CHARS = 200
+# 验收结论的行首（§106.1）：结束回执正文与 ab status 文字共用
+ACCEPT_NOTE_LABEL = "验收结论："
 
 
 @dataclass(frozen=True)
@@ -92,15 +94,19 @@ def closure_recipients(task: Task, attempts: list[Attempt]) -> list[Recipient]:
     return recipients
 
 
-def closure_body(task: Task, state: str, *, decider: str, reason: str | None, command: str | None = None) -> str:
+def closure_body(task: Task, state: str, *, decider: str, reason: str | None, command: str | None = None,
+                 note: str | None = None) -> str:
     """结束回执正文：说明谁在什么终态结束了任务；只划清协议边界（不汇报、不给发起方发消息），收到后怎么做由接收方自己判断。
 
     `command` 缺省按本进程入口解析（DESIGN §45.36）：正文里提到的命令必须是对方能直接敲的那个。
+    note 是 `accept --note` 的验收结论（§106.1）：只在验收时另起一行「验收结论：…」，有意让执行方与复核方看到验收时
+    说了什么；本机与跨设备共用本函数，关闭不带结论。
     """
     title = f"「{task.title}」" if task.title else ""
     tail = f"不需要 {command or command_name()} report，也不用再给发起方发消息。"
     if state == ACCEPTED:
-        return f"状态同步：任务{title}已由 {decider} 验收，协作结束。这不代表已部署或用户实机验收。{tail}"
+        text = f"状态同步：任务{title}已由 {decider} 验收，协作结束。这不代表已部署或用户实机验收。{tail}"
+        return f"{text}\n{ACCEPT_NOTE_LABEL}{note.strip()}" if note and note.strip() else text
     note = f"（原因：{reason[:MAX_REASON_CHARS]}）" if reason else ""
     return f"状态同步：任务{title}已由 {decider} 关闭{note}。{tail}"
 
@@ -116,9 +122,13 @@ def queue_closures(
     reason: str | None,
     sender: EndpointRef | None,
     sender_class: str | None,
+    note: str | None = None,
 ) -> ClosureOutcome:
-    """在调用方的写事务内为每个接收者排一条结束回执；容量不足的跳过并记事件，其他账本错误照常抛出。"""
-    body = closure_body(task, state, decider=decider, reason=reason)
+    """在调用方的写事务内为每个接收者排一条结束回执；容量不足的跳过并记事件，其他账本错误照常抛出。
+
+    note 是验收结论（§106.1），只在 state 为验收时写进正文。
+    """
+    body = closure_body(task, state, decider=decider, reason=reason, note=note)
     queued: list[Attempt] = []
     skipped: list[tuple[Recipient, str]] = []
     for recipient in closure_recipients(task, attempts):

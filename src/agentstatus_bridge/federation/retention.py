@@ -26,7 +26,8 @@ STAGING_GRACE_MS = DAY_MS  # 刚被重新冻结复用的 staging 副本不删，
 SWEEP_TASKS = 200  # 一轮最多检查的结束任务数
 _UNRESOLVED_OUTBOX = ("ready", "submitting", "accepted")
 _UNRESOLVED_INBOX = ("receiving", "ready")
-_REPORT_CONTENT_KEYS = ("note", "refs", "commit")
+# adopt（§106.4 接手请求的可选键）带新会话的远端引用与对端发布的名字，与说明同样过保留期清掉
+_REPORT_CONTENT_KEYS = ("note", "refs", "commit", "adopt")
 
 
 class RetentionPaths(Protocol):
@@ -215,6 +216,15 @@ def _compact_task(store: FederatedStore, authority_device: str, task_id: str, *,
                          (json.dumps(_envelope_tombstone(load_dict(raw)), ensure_ascii=False), msg_id))
         conn.execute("UPDATE fed_inbox SET envelope_json=NULL WHERE json_extract(envelope_json,'$.authorityDeviceId')=?"
                      " AND json_extract(envelope_json,'$.taskId')=?", (authority_device, task_id))
+        # 验收结论（§106.1）记在发起设备 accepted 事件的 detail.note：与报告的 note 同一口径清掉，事件本身留下
+        for event_id, raw in conn.execute(
+                "SELECT id, detail_json FROM fed_events WHERE authority_device=? AND task_id=? AND kind='accepted'",
+                (authority_device, task_id)).fetchall():
+            detail = load_dict(raw)
+            if "note" in detail:
+                detail.pop("note")
+                conn.execute("UPDATE fed_events SET detail_json=? WHERE id=?",
+                             (json.dumps(detail, ensure_ascii=False), event_id))
         # 附件行：先改 expired 并清原始路径；交付叶/冻结副本留给第二步按引用重查后删
         conn.execute("UPDATE fed_attachments SET state='expired', original_path='', resolved_path='', retain_until=NULL"
                      " WHERE authority_device=? AND task_id=? AND state!='expired'", (authority_device, task_id))

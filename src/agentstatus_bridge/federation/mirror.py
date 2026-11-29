@@ -18,7 +18,7 @@ from . import authority, envelopes
 from .codec import CodecError, canonical_bytes, is_hex32, sha256_hex
 from .fedstore import FederatedStore, FedAttempt, FedTask, dump, load_dict
 from .refs import AttemptDefinition, Checkpoint, RemoteEndpointRef, TargetRef, WireActor
-from ..model import EndpointRef, Phase, TaskView, defer_pending, describe
+from ..model import ADOPT_REPORT_KIND, EndpointRef, Phase, TaskView, defer_pending, describe
 from ..reminders import PendingReminder, pending_notices, reminder_candidate
 from .views import derive_work, initial_work, model_attempt, model_attempts, model_task
 
@@ -497,8 +497,11 @@ def _apply_decision(store: FederatedStore, ident: authority.Identity, envelope: 
     store.add_decision(reporter_device=ident.device_id, report_operation_id=operation,
                        authority_revision=int(envelope.get("authorityRevision", 1)), decision=decision,
                        reason=data.get("reason") if isinstance(data.get("reason"), str) else None)
+    detail: dict[str, Any] = {"reason": data.get("reason")}
+    if isinstance(report.get("report"), dict) and report["report"].get("kind") == ADOPT_REPORT_KIND:
+        detail["kind"] = ADOPT_REPORT_KIND  # 接手请求的裁决（§106.4）：时间线据此写「接手请求」而不是「汇报」
     store.add_event(envelope["authorityDeviceId"], envelope["taskId"], f"report_{decision}", now=now,
-                    attempt_seq=report["attempt_seq"], detail={"reason": data.get("reason")})
+                    attempt_seq=report["attempt_seq"], detail=detail)
 
 
 def _to_authority(store: FederatedStore, ident: authority.Identity, envelope: dict[str, Any], *, source_device: str,
@@ -582,6 +585,9 @@ class LocalReport:
     source: str  # agent / manual
     # 提问（DESIGN §104.9 五）：kind=progress，随汇报帧作为可选键 ask 传给 A；旧 A 只记成 progress
     ask: bool = False
+    # 接手请求（DESIGN §106.4）：kind=adopt 时的可选键 {to: 新会话的 RemoteEndpointRef 字典, forced: bool}；
+    # 只发给目录声明了 adoptExecutor 的发起设备（调用方判）
+    adopt: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -670,6 +676,8 @@ def submit_report(store: FederatedStore, ident: authority.Identity, report: Loca
             body["commit"] = report.commit
         if report.ask:
             body["ask"] = True
+        if report.adopt is not None:
+            body["adopt"] = report.adopt
         fact = {**body, "authorityDeviceId": current.authority_device, "taskId": current.task_id,
                 "attempt": attempt.seq, "operationId": operation_id, "reporter": report.reporter.to_dict(),
                 "reporterClass": report.reporter_class}

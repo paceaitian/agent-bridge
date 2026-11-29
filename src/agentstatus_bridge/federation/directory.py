@@ -41,7 +41,9 @@ NAME_POLICY = "agent-native-v1"
 TARGET_REMOTE_INVALID = "target_remote_invalid"
 # 本版对端能处理的可选能力，随目录快照发布（可选键 features）；发起方据此决定能不能发跨设备告知（§95.5.7）。
 # ask（§104.9 五）：本设备作为发起设备时认汇报帧的可选键 ask（提问会叫醒发起方）；执行方据此决定要不要提示「可能不会叫醒」
-FEATURES: tuple[str, ...] = ("fyi", "ask")
+# adoptExecutor（§106.4）：本设备作为发起设备时认汇报帧的新种类 adopt（执行设备上的新会话接手执行方）；执行设备只给
+# 声明了它的发起设备发接手请求，否则退回请发起方改派的说明
+FEATURES: tuple[str, ...] = ("fyi", "ask", "adoptExecutor")
 
 
 class DirectoryError(Exception):

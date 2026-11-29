@@ -7,6 +7,7 @@ checkpoint 高 revision 规则；收件重复/冲突；非权威来源；窄同�
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import sqlite3
 import tempfile
@@ -228,8 +229,9 @@ class HostileRemoteIdBodyTests(FederationTestCase):
 
     def test_result_notice_escapes_a_non_uuid_executor_id(self) -> None:
         first = self.bodies_after_result(flow="handoff")[0]
-        self.assertTrue(first.startswith("你发起的任务「跨设备任务」") and first.endswith(f"（codex@id:{self.ESCAPED}）。"),
-                        first)
+        # §106.3：首行在执行方标识之后同一行接用时（A 建尝试 T0、采纳 T0+4 毫秒）
+        self.assertTrue(first.startswith("你发起的任务「跨设备任务」")
+                        and first.endswith(f"（codex@id:{self.ESCAPED}）。用时 不到 1 分钟。"), first)
 
     def test_uuid_ids_are_unchanged_and_line_breaks_cannot_be_forged(self) -> None:
         self.assertEqual(text_id_token(Provider.CODEX, CODEX_B), f"codex@id:{CODEX_B}")  # 合法 UUID 原样
@@ -953,6 +955,124 @@ class MirrorRuleTests(FederationTestCase):
             self.b_report(task.task_id, 1, "failed", now=T0 + 9)
         self.assertEqual(finalized.exception.code, "attempt_report_finalized")
 
+
+
+class ReceiptTimingTests(FederationTestCase):
+    """§106.3：跨设备结果回执首行的用时用发起设备的两个时刻（建立尝试、采纳汇报），含传输时间；序号按工作尝试计。"""
+
+    def receipt_head(self, task_id: str) -> str:
+        notices = [item for item in self.a.store.attempts(DEV_A, task_id)
+                   if item.role == "notice" and item.options.get("noticeKind") == "result"]
+        return notices[-1].body.splitlines()[0]
+
+    def test_elapsed_uses_the_authority_clock_and_rework_is_attempt_two(self) -> None:
+        task, first = self.create()
+        pump(self.a, self.b, now=T0 + 1)
+        deliver(self.b, first.msg_id, "queued", now=T0 + 2)
+        self.b_report(task.task_id, 1, "failed", note="做不了", now=T0 + 3)  # B 的钟不参与
+        pump(self.b, self.a, now=T0 + 3_725_000)
+        head = self.receipt_head(task.task_id)
+        self.assertTrue(head.startswith("你发起的任务「跨设备任务」无法完成（") and head.endswith("）。用时 1 小时 2 分钟。"), head)
+        current = self.a.store.get_task(DEV_A, task.task_id)
+        assert current is not None
+        retried = authority.retry_task(self.a.store, self.a.ident, current, force=False, message="再试",
+                                       new_target=None, rework_body=lambda *args: "返工", now=T0 + 4_000_000)
+        self.assertEqual(retried.attempt.seq, 3)
+        pump(self.a, self.b, now=T0 + 4_000_001)
+        deliver(self.b, retried.attempt.msg_id, "queued", now=T0 + 4_000_002)
+        self.b_report(task.task_id, 3, "result", note="好了", now=T0 + 4_000_003)
+        pump(self.b, self.a, now=T0 + 4_000_000 + 90_000)
+        head = self.receipt_head(task.task_id)
+        self.assertTrue(head.startswith("你发起的任务「跨设备任务」已完成（") and head.endswith("）。第 2 次尝试，用时 1 分钟。"),
+                        head)
+
+    def test_deferred_attempt_counts_from_its_due_time(self) -> None:
+        due_ms = T0 + 600_000
+        task, first = authority.create_task(
+            self.a.store, self.a.ident, title="跨设备任务", flow="handoff", body="请修复 X", refs=[],
+            origin=self.origin, origin_actor=self.origin_actor(), origin_class="bypass", target=self.worker_remote,
+            reviewer=None, now=T0, defer_until=due_ms / 1000.0)
+        pump(self.a, self.b, now=due_ms)
+        deliver(self.b, first.msg_id, "queued", now=due_ms + 1)
+        self.b_report(task.task_id, 1, "result", now=due_ms + 2)
+        pump(self.b, self.a, now=due_ms + 65_000)
+        self.assertTrue(self.receipt_head(task.task_id).endswith("）。用时 1 分钟。"), self.receipt_head(task.task_id))
+
+
+class CloseReasonTruncationTests(FederationTestCase):
+    """跨设备 close --reason 超过 64 字（§106.6 第 4 条，原夹具复现脚本改写）：
+    发出端按码位截到 64 字，发起设备 state 保留完整原因；接收端对旧发起设备发出的超长原因同样截短照收（§106 审计 B8）。"""
+
+    # 含增补平面字符：截断按码位而不是按 UTF-16 或字节
+    REASON = "长" * 30 + "\U0001F600" * 40
+
+    def closed(self) -> Any:
+        task, first = self.create()
+        pump(self.a, self.b, now=T0 + 1)
+        deliver(self.b, first.msg_id, "queued", now=T0 + 2)
+        pump(self.b, self.a, now=T0 + 3)
+        current = self.a.store.get_task(DEV_A, task.task_id)
+        assert current is not None
+        authority.finish(self.a.store, self.a.ident, current, state=CLOSED, reason=self.REASON, decider="user",
+                         sender=None, sender_class="unknown", now=T0 + 5)
+        return task
+
+    def test_long_reason_reaches_the_mirror_truncated(self) -> None:
+        task = self.closed()
+        results = pump(self.a, self.b, now=T0 + 6)
+        self.assertTrue(results and all(item.status == "applied" for item in results), results)
+        mirror_task = self.b.store.get_task(DEV_A, task.task_id)
+        assert mirror_task is not None
+        self.assertEqual(mirror_task.state["closedAt"], T0 + 5)
+        self.assertEqual(mirror_task.state["closeReason"], self.REASON[:64])
+        self.assertEqual(len(mirror_task.state["closeReason"]), 64)
+        # 结束回执随同一封信封到了执行设备
+        self.assertTrue(any(item.is_closure for item in self.b.store.attempts(DEV_A, task.task_id)))
+        authority_task = self.a.store.get_task(DEV_A, task.task_id)
+        assert authority_task is not None
+        self.assertEqual(authority_task.state["closeReason"], self.REASON)  # 发起设备保留完整原因
+
+    def test_checkpoint_truncates_only_over_the_limit(self) -> None:
+        task = self.closed()
+        current = self.a.store.get_task(DEV_A, task.task_id)
+        assert current is not None
+        attempts = self.a.store.attempts(DEV_A, task.task_id)
+        exact = "原" * 64
+        for reason, expected in ((exact, exact), (None, None), (self.REASON, self.REASON[:64])):
+            with self.subTest(reason=reason):
+                state = {**current.state, "closeReason": reason}
+                data = authority.build_checkpoint(replace(current, state=state), attempts).to_dict()
+                self.assertEqual(data["closeReason"], expected)
+
+    def test_old_sender_long_reason_is_truncated_and_accepted(self) -> None:
+        # §106 审计 B8：旧发起设备（W3.21、0cb09bf）发出的 checkpoint 带完整原因；读方不比写方严，按码位截到 64 字照收
+        task = self.closed()
+        sent = 0
+        for item in self.a.store.outbox():
+            envelope = json.loads(item["envelope_json"])
+            if envelope["targetDeviceId"] != DEV_B:
+                continue
+            envelope["data"]["checkpoint"]["closeReason"] = self.REASON
+            result = mirror.receive(self.b.store, self.b.ident, envelope, source_device=DEV_A,
+                                    payload_hash=item["payload_hash"], now=T0 + 6)
+            self.assertEqual(result.status, "applied")
+            self.a.store.set_outbox_state(item["msg_id"], state="received")
+            sent += 1
+        self.assertGreaterEqual(sent, 1)
+        mirrored = self.b.store.get_task(DEV_A, task.task_id)
+        assert mirrored is not None
+        self.assertEqual((mirrored.state["closedAt"], mirrored.state["closeReason"]), (T0 + 5, self.REASON[:64]))
+
+    def test_non_string_reason_is_still_rejected(self) -> None:
+        task = self.closed()
+        [item] = [row for row in self.a.store.outbox() if json.loads(row["envelope_json"])["targetDeviceId"] == DEV_B][:1]
+        envelope = json.loads(item["envelope_json"])
+        envelope["data"]["checkpoint"]["closeReason"] = 123
+        with self.assertRaises(CodecError) as rejected:
+            mirror.receive(self.b.store, self.b.ident, envelope, source_device=DEV_A, payload_hash=item["payload_hash"],
+                           now=T0 + 6)
+        self.assertEqual(rejected.exception.detail, "checkpoint_reason")
+        del task
 
 if __name__ == "__main__":
     unittest.main()

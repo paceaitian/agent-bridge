@@ -183,7 +183,8 @@ def todo_item(task: Task, attempts: list[Attempt], me: EndpointRef, *, present: 
     情形包括 /clear、/branch、/new；同进程 /resume 到无关会话时也会出现，只是提示，接不接由 agent 决定。
     执行方按有效接收方与实际收到消息的那一代比对。每个命中的角色一条带 `--as` 的完整命令：两种角色都可接时
     不带 --as 会撞 adopt_role_ambiguous。command_ref 同 todo.local_items（联邦权威任务带 --origin-device）；
-    roles 限定提示哪些角色（联邦任务本轮只能在权威端接发起方，只传 origin）。
+    roles 限定提示哪些角色（联邦任务：权威端两种角色都判，远端执行方的原会话是显示引用、对不上本进程，不会命中；
+    镜像只传 executor，§106.4）。
     me_source 是调用方端点的 generation_source：为 daemon 时 (pid, start) 是 daemon 的，同 daemon 下无关的会话也对得上，
     不做同进程判定、不给提示，只留显式 adopt 与 --orphaned（§105.11 F4）。
     """

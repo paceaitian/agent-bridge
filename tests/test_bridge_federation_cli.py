@@ -220,6 +220,50 @@ class EndToEndTests(FedCliCase):
         code, out, err = self.run_on("win", "status", task_id, "--json", caller=as_agent(WORKER))
         self.assertEqual(json.loads(out)["phase"], "done", err)
 
+    def test_accept_note_reaches_the_remote_closure_and_stays_on_the_authority(self) -> None:
+        """§106.1：跨设备 accept --note 的结论写进结束回执（执行方看得到）、记在发起设备 accepted 事件的 detail，
+        不进 checkpoint；镜像只得到 acceptedAt，不显示结论；投递日志不含结论。"""
+        note = "结论：合入 NOTE-106-FED"
+        task_id = self.delivered_task()
+        self.assertEqual(self.run_on("win", "report", task_id, "--origin-device", "vm", "--result",
+                                     caller=as_agent(WORKER))[0], 0)
+        self.pump("win", "vm")
+        code, out, err = self.run_on("vm", "accept", task_id, "--note", note, "--json", caller=as_agent(ORIGIN))
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("acceptNote", json.loads(out))  # accept --json 键集照旧
+        with self.store("vm") as store:
+            self.assertEqual(store.accepted_note(DEV_A, task_id), note)
+            [closure] = [item for item in store.attempts(DEV_A, task_id) if item.is_closure]
+            self.assertTrue(closure.body.endswith(f"\n验收结论：{note}"), closure.body)
+            for item in store.outbox():  # 结论只在结束回执正文里，不进任何 checkpoint
+                envelope = json.loads(item["envelope_json"])
+                self.assertNotIn("NOTE-106-FED", json.dumps(envelope.get("data", {}).get("checkpoint"),
+                                                            ensure_ascii=False))
+        code, out, err = self.run_on("vm", "status", task_id, "--json")
+        document = json.loads(out)
+        self.assertEqual(document["acceptNote"], note)
+        self.assertIsInstance(document["acceptedAt"], int)
+        code, out, err = self.run_on("vm", "status", task_id)
+        rows = out.splitlines()
+        self.assertIn("已完成", rows[1])
+        self.assertEqual(rows[2], f"  验收结论：{note}")
+        self.pump("vm", "win")
+        logged: list[object] = []
+        transport = RecordingTransport(Provider.CODEX)
+        with self.store("win") as store:
+            FederationDispatcher(store, self.ident("win"), RelayPaths(self.states["win"]),
+                                 discover=lambda: [WORKER], transports={Provider.CODEX: transport},
+                                 reply_address=None, command="ab",
+                                 log=lambda event, fields: logged.append((event, dict(fields)))).run_once()
+        [(_endpoint, text, _context)] = transport.calls
+        self.assertIn(f"验收结论：{note}", text)
+        self.assertNotIn("NOTE-106-FED", repr(logged))
+        code, out, err = self.run_on("win", "status", task_id, "--json", caller=as_agent(WORKER))
+        mirrored = json.loads(out)
+        self.assertEqual(mirrored["acceptedAt"], document["acceptedAt"])  # 镜像只从 checkpoint 得到时刻
+        self.assertNotIn("acceptNote", mirrored)
+        self.assertNotIn("验收结论", self.run_on("win", "status", task_id, caller=as_agent(WORKER))[1])
+
     def test_actor_tokens_and_closure_decider_use_full_id(self) -> None:
         """§91.4.2/冻结附注 P3-3：联邦 wireToken（发起方 actor、汇报方 reporter）随事实保存并可转发到别的设备，
         一律 provider@id:<完整ID>；参与方跨设备时结束回执的 decider 也写完整 ID。本机名字 lead/impl 不进这些标识。"""
