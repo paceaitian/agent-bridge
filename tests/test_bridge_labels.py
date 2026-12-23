@@ -7,16 +7,19 @@ from itertools import product
 import unittest
 from unittest.mock import patch
 
-from agentstatus_bridge import cli, labels, views, store as store_module
+from agentstatus_bridge import cli, labels, summary, views, store as store_module
+from agentstatus_bridge.endpoints import ADAPTERS
 from agentstatus_bridge.naming import DEFAULT_COMMAND as CMD
 from agentstatus_bridge.ids import short
 from agentstatus_bridge.labels import next_step
 from agentstatus_bridge.model import (
     DELIVERY_NEEDS_ATTENTION,
+    INBOX_PROVIDERS,
     Attempt,
     Delivery,
     Flow,
     Phase,
+    Provider,
     ReportKind,
     Role,
     Runtime,
@@ -101,6 +104,10 @@ class NextStepTests(unittest.TestCase):
         held = next_step(task(), [attempt(delivery=Delivery.HELD)], ref="a" * 32)
         assert held is not None
         self.assertIsNone(held.command, "等待批准时不给出重发命令")
+        for delivery in (Delivery.WRITTEN, Delivery.QUEUED):
+            waiting = next_step(task(), [attempt(delivery=delivery)], ref="a" * 32)
+            assert waiting is not None
+            self.assertEqual((waiting.action, waiting.command), ("wait", f"{CMD} wait {'a' * 32}"))
         accept = next_step(task(), [attempt(work=Work.RESULT)], ref="a" * 32)
         assert accept is not None
         self.assertEqual(accept.command, f"{CMD} accept {'a' * 32}")
@@ -108,6 +115,8 @@ class NextStepTests(unittest.TestCase):
     def test_cli_text_is_unchanged_by_refactor(self) -> None:
         # 拆分前 cli._next_step（§48 R6 起在 views）的原文逐字冻结（短 ID）
         tid = short("a" * 32)
+        # 默认不等（§108.9 第 3 条）；`wait` 留给脚本，命令字段不变。这里的任务由终端发起，没有会话可推送
+        waiting = f"回执不会推送，用 {CMD} status {tid} 查看；脚本可用 {CMD} wait {tid}"
         cases = [
             (task(control="paused"), [attempt(delivery=Delivery.PENDING)], f"{CMD} resume {tid} 继续发送"),
             (task(), [attempt(delivery=Delivery.PENDING)], f"等后台 worker 发送；不需要了可 {CMD} cancel {tid}"),
@@ -128,13 +137,42 @@ class NextStepTests(unittest.TestCase):
                 [attempt(role=Role.REVIEW, work=Work.RESULT)],
                 f"{CMD} accept {tid} 验收；复核结论见 {CMD} status {tid}",
             ),
-            (task(), [attempt(delivery=Delivery.WRITTEN)], f"已写入对方会话，等待对方汇报；{CMD} wait {tid} 可以一直等到结果"),
-            (task(), [attempt()], f"等待对方汇报；{CMD} wait {tid} 可以一直等到结果"),
+            (task(), [attempt(delivery=Delivery.WRITTEN)], f"已写入对方会话，等待对方汇报；{waiting}"),
+            (task(), [attempt()], f"等待对方汇报；{waiting}"),
             (task(accepted_at=5.0), [attempt()], None),
         ]
         for item, attempts, expected in cases:
             with self.subTest(expected=expected):
                 self.assertEqual(views._next_step(item, attempts), expected)
+
+    def test_waiting_step_only_promises_what_the_task_can_prove(self) -> None:
+        """§108.10 第 2 条：确定不推送时指向 status；会尝试推送时写成条件句，因为发起会话此刻收不收得到不知道。"""
+        polled = "回执不会推送，用 trial status T 查看；脚本可用 trial wait T"
+        conditional = "发起会话收得到回执就结束本轮即可，收不到就用 trial status T 查看；脚本可用 trial wait T"
+        quiet = {"notify": False}
+        cases = (
+            ("claude", task(origin=ref(Provider.CLAUDE)), conditional),
+            ("codex", task(origin=ref(Provider.CODEX), options={"notify": True}), conditional),
+            ("claude --no-notify", task(origin=ref(Provider.CLAUDE), options=quiet), polled),
+            ("windows poll_only", task(origin=ref(Provider.CODEX), options={**quiet, "receiptMode": "poll_only"}), polled),
+            ("grok", task(origin=ref(Provider.GROK)), polled),
+            ("terminal", task(), polled),
+        )
+        for name, item, expected in cases:
+            for delivery, prefix in ((Delivery.WRITTEN, "已写入对方会话，"), (Delivery.QUEUED, "")):
+                for reserved in (0, 1):
+                    with self.subTest(case=name, delivery=delivery, reserved=reserved):
+                        step = next_step(item, [attempt(delivery=delivery)], ref="T", command="trial", reserved=reserved)
+                        assert step is not None
+                        self.assertEqual((step.action, step.command), ("wait", "trial wait T"))
+                        self.assertEqual(step.text, f"{prefix}等待对方汇报；{expected}")
+                        self.assertNotIn("叫醒", step.text)
+            with self.subTest(case=name, view="summary"), patch.object(labels, "command_name", return_value="trial"):
+                entry = summary._task_entry(item, [attempt()], ref="T")
+                self.assertEqual(entry["next"], {"action": "wait", "text": f"等待对方汇报；{expected}", "command": "trial wait T"})
+
+    def test_inbox_providers_match_the_adapters(self) -> None:
+        self.assertEqual(INBOX_PROVIDERS, {provider for provider, adapter in ADAPTERS.items() if adapter.inbox})
 
     def test_every_runtime_has_a_label(self) -> None:
         # 打印路径是直接下标（cli.peers / cli.send），漏一个成员就是 KeyError 而不是难看的文案

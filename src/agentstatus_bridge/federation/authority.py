@@ -22,6 +22,7 @@ from ..model import (
     ADOPTED_FROM_OPTION,
     DEFER_OPTION,
     EXPECT_OPTION,
+    INBOX_PROVIDERS,
     MAY_HAVE_ARRIVED,
     PHASE_LABELS,
     RECEIPT_OF_OPTION,
@@ -64,8 +65,6 @@ ADOPT_REJECT_REASONS = frozenset({"stale_attempt", "task_finished", "adopt_not_r
                                   "capacity_attempts", "capacity_pending"})
 # 可改派的交接：工作仍开着（与 adopt.adoptable_work、todo「待你汇报」同口径）
 _ADOPT_OPEN_WORK = frozenset({Work.AWAITING_ACK.value, Work.ACKNOWLEDGED.value, Work.IN_PROGRESS.value})
-# 有收件通道的 provider（Grok 只读，§45.34）
-INBOX_PROVIDERS = frozenset({Provider.CODEX, Provider.CLAUDE})
 
 
 @dataclass(frozen=True)

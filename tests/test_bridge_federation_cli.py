@@ -37,6 +37,8 @@ from agentstatus_bridge.federation.delivery import FederationDispatcher
 from agentstatus_bridge.federation.errors import FedCliError
 from agentstatus_bridge.federation.fedstore import FED_DB_NAME, FederatedStore, now_ms
 from agentstatus_bridge.federation.relay import Relay, RelayPaths
+from agentstatus_bridge.federation.views import model_attempts, model_task
+from agentstatus_bridge.labels import next_step
 from agentstatus_bridge.model import Delivery, Endpoint, Provider, ReportKind
 from agentstatus_bridge.platforms.linux.process import ProcessInfo
 from agentstatus_bridge.store import DB_NAME, Store
@@ -186,6 +188,64 @@ class FedCliCase(unittest.TestCase):
         self.assertGreaterEqual(self.pump("vm", "win"), 1)
         self.assertEqual(len(self.deliver_on_b().calls), 1)
         return task_id
+
+
+class SendHintTests(FedCliCase):
+    """跨设备 send/report 的提示（DESIGN §108.10 第 2、3、5 条）：与本机同一判据，relay 不在时仍按任务 ID 指路。"""
+
+    SEND = ("send", "--device", "win", "--to", f"codex@id:{THREAD_B}", "-m", "请处理 X")
+
+    def test_receipt_hint_follows_the_origin_session(self) -> None:
+        for name, caller, extra, pushed in (("agent", as_agent(ORIGIN), (), True),
+                                            ("no-notify", as_agent(ORIGIN), ("--no-notify",), False),
+                                            ("terminal", USER, (), False)):
+            with self.subTest(case=name):
+                code, out, err = self.run_on("vm", *self.SEND, *extra, caller=caller)
+                self.assertEqual(code, 0, err)
+                self.assertIn("查看进展：", out)
+                self.assertNotIn(" wait ", out)
+                self.assertEqual("回执会作为新消息叫醒你" in out, pushed)
+                self.assertEqual("回执不会推送" in out, not pushed)
+                with self.store("vm") as store:
+                    task_id = max(store.tasks(), key=lambda item: item.state["createdAt"]).task_id
+                self.pump("vm", "win")
+                self.deliver_on_b()
+                self.pump("win", "vm")
+                # 摘要与接手后的「下一步」都由这份投影算出：发起方的种类与 --no-notify 要带得过来
+                with self.store("vm") as store:
+                    [task] = [item for item in store.tasks() if item.task_id == task_id]
+                    step = next_step(model_task(task), model_attempts(store.attempts(task.authority_device, task_id)), ref="T")
+                assert step is not None
+                self.assertEqual(step.action, "wait")
+                self.assertEqual("回执不会推送，用 " in step.text, not pushed, step.text)
+                self.assertEqual("发起会话收得到回执就结束本轮即可" in step.text, pushed, step.text)
+
+    def test_missing_relay_points_to_the_task_and_keeps_json_stdout_clean(self) -> None:
+        """四种写法都在 stderr 按 ID 指路，原因与「勿重复执行」只说一次；--json 的 stdout 只有一份文档。"""
+        self.relay_up = False
+        seen: set[str] = set()
+        for extra in ((), ("--fyi",), ("--json",), ("--fyi", "--json")):
+            with self.subTest(extra=extra):
+                code, out, err = self.run_on("vm", *self.SEND, *extra, caller=as_agent(ORIGIN))
+                self.assertEqual(code, cli.EXIT_UNAVAILABLE)
+                with self.store("vm") as store:
+                    [task_id] = {item.task_id for item in store.tasks(include_finished=True)} - seen
+                seen.add(task_id)
+                self.assertRegex(err, rf"提示：按任务 ID 查看：\S+ status {task_id[:8]}\n")
+                self.assertEqual((err.count("重复执行"), err.count("提示：")), (1, 1))
+                self.assertNotIn("提示：", out)
+                if "--json" in extra:
+                    self.assertEqual(json.loads(out)["id"], task_id)
+                else:
+                    self.assertIn("查看投递：" if extra else "查看进展：", out)
+                    self.assertNotIn("叫醒你", out)
+
+    def test_pending_cross_device_ack_output_is_unchanged(self) -> None:
+        task_id = self.delivered_task()
+        code, out, err = self.run_on("win", "report", task_id, "--origin-device", "vm", "--ack", caller=as_agent(WORKER))
+        self.assertEqual(code, 0, err)
+        self.assertIn("已提交，等待发起设备确认", out)
+        self.assertNotIn("只记账", out)
 
 
 class EndToEndTests(FedCliCase):

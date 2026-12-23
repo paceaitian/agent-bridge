@@ -21,6 +21,10 @@ class Provider(StrEnum):
     GROK = "grok"
 
 
+# 有收件通道的 provider；静态能力，某个会话此刻收不收得到还要看发现时的 no_inbox
+INBOX_PROVIDERS = frozenset({Provider.CODEX, Provider.CLAUDE})
+
+
 class Runtime(StrEnum):
     """投递前参考的对方运行状态；只影响何时发送，不是任务证据。"""
 

@@ -161,7 +161,9 @@ class ReleaseTests(unittest.TestCase):
             # §104.9 三：消息第二行与交接页脚的纯函数用例真跑（VM→Windows 的任务由 Windows 渲染第二行）
             'test_bridge_action_line_portable',
             # §105：adopt 的纯判定与 Windows 假内核 CLI 用例真跑，Linux CLI/账本/联邦夹具类按 POSIX-only 跳过
-            'test_bridge_adopt'})
+            'test_bridge_adopt',
+            # §108：guide 只看生成好的文本与解析器，两个平台的完整输出分别核对，不需要账本与平台夹具
+            'test_bridge_guide'})
         for name in ci.MODULES:self.assertTrue((ROOT/'tests'/f'{name}.py').is_file())
         native=(ROOT/'tests/test_bridge_windows_native.py').read_text()
         self.assertIn('if api.token(api.k.GetCurrentProcess()).elevated:',native)

@@ -4,7 +4,7 @@ from __future__ import annotations
 from agentstatus_bridge.doctor import _runtime_available as actual_runtime_available
 from agentstatus_bridge.platforms import path_values
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 import fcntl
@@ -420,6 +420,117 @@ class CliTests(unittest.TestCase):
                 store.add_attempt(task_id, role=Role.NOTICE, target=LEAD.ref, body='capacity fixture',
                                   refs=[], now=3.0, sender=IMPL.ref, sender_class='bypass')
 
+    PUSHED = "发完直接结束本轮：回执会作为新消息叫醒你"
+    POLLED = "回执不会推送，需要时用 "
+
+    def test_send_says_whether_the_receipt_will_wake_the_caller(self) -> None:
+        """§108.10 第 2 条：普通任务、没加 --no-notify、有发起会话且它能收件，四条同时满足才叫它结束本轮等回执。"""
+        self.endpoints = [IMPL, REVIEW, LEAD, endpoint(GROK.ref, issues=("no_inbox",))]
+        cases = (
+            ("claude", as_agent(LEAD), (), True),
+            ("claude --after", as_agent(LEAD), ("--after", "30m"), True),
+            ("claude --no-notify", as_agent(LEAD), ("--no-notify",), False),
+            ("grok", as_agent(self.endpoints[-1]), (), False),
+            ("terminal", USER, (), False),
+        )
+        for name, caller, extra, pushed in cases:
+            with self.subTest(case=name):
+                self.caller = caller
+                code, out, err = self.run_cli("send", "--to", "codex@impl", "-m", "x", "--no-wait", *extra)
+                self.assertEqual((code, err), (0, ""))
+                self.assertIn("查看进展：", out)
+                self.assertNotIn(" wait ", out)
+                self.assertEqual((self.PUSHED in out, self.POLLED in out), (pushed, not pushed))
+                # status 的下一步与上面一致：确定不推送时直说，其余只写条件句（账本里看不出会话此刻能不能收件）
+                with self.store() as store:
+                    task_id = store.list_tasks()[-1].id
+                if "--after" not in extra:
+                    self.mark_sent(task_id)
+                    code, status, err = self.run_cli("status", task_id)
+                    self.assertEqual((code, err), (0, ""))
+                    self.assertEqual(f"回执不会推送，用 {CMD} status {task_id[:8]} 查看" in status, not pushed, status)
+                    self.assertEqual("发起会话收得到回执就结束本轮即可" in status, pushed, status)
+        self.caller = as_agent(LEAD)
+        code, out, err = self.run_cli("send", "--to", "codex@impl", "-m", "x", "--fyi")
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("回执", out)
+
+    def test_send_exit_codes_name_the_task_on_stderr_only_after_it_exists(self) -> None:
+        """§108.10 第 5 条：已建任务的 3/6/7 按任务 ID 指路且只走 stderr；写入前拒绝的 3 没有 ID，只写原因。"""
+        def settle(delivery: Delivery) -> Callable[[Store, str, float], object]:
+            def wait(store: Store, task_id: str, _timeout: float) -> object:
+                attempt = store.attempts(task_id)[-1]
+                store.begin_send(attempt.id, now=1.0, pid=1, start_ticks="1")
+                store.finish_send(attempt.id, delivery=delivery, reason="test", provider_ref=None, detail={}, now=2.0)
+                return store.attempts(task_id)[-1]
+            return wait
+
+        self.caller = as_agent(LEAD)
+        cases = (
+            (Delivery.FAILED, True, cli.EXIT_REJECTED, ("首次投递确定没送到", "不要重新 send", " retry ")),
+            (Delivery.UNKNOWN, True, cli.EXIT_UNKNOWN, ("是否送达不明，不会自动重发", "--force")),
+            (None, False, cli.EXIT_UNAVAILABLE, ("已记入账本，不要重复执行", " doctor ")),
+        )
+        for delivery, worker_up, expected, phrases in cases:
+            for mode in ((), ("--json",)):
+                with self.subTest(expected=expected, mode=mode):
+                    self.worker_up = worker_up
+                    wait = settle(delivery) if delivery is not None else (lambda _store, _task, _timeout: None)
+                    with patch.object(cli, "_wait_first_delivery", side_effect=wait):
+                        code, out, err = self.run_cli("send", "--to", "codex@impl", "-m", "x", *mode)
+                    self.assertEqual(code, expected)
+                    with self.store() as store:
+                        task_id = store.list_tasks()[-1].id
+                    if mode:
+                        self.assertEqual(json.loads(out)["id"], task_id)
+                    else:
+                        self.assertIn(f" status {task_id[:8]}", out)
+                        self.assertNotIn(self.PUSHED, out)
+                    for phrase in (f" status {task_id[:8]}", *phrases):
+                        self.assertIn(phrase, err)
+        with self.store() as store:
+            before = len(store.list_tasks())
+        for mode in ((), ("--json",)):
+            code, out, err = self.run_cli("send", "--to", "codex@impl", "-m", "x", "--after", "30s", *mode)
+            self.assertEqual((code, out), (cli.EXIT_REJECTED, ""))
+            self.assertIn("[after_invalid]", err)
+            self.assertNotIn(" status ", err)
+        with self.store() as store:
+            self.assertEqual(len(store.list_tasks()), before)
+
+    def test_fyi_without_a_worker_names_the_task_on_stderr_once(self) -> None:
+        """--fyi 建好任务而 worker 起不来（退出 6）：两种输出都在 stderr 按 ID 指路，原因与「勿重复执行」只说一次。"""
+        self.caller = as_agent(LEAD)
+        for mode in ((), ("--json",)):
+            with self.subTest(mode=mode), patch.object(cli, "_ensure_worker", side_effect=OSError("synthetic")):
+                code, out, err = self.run_cli("send", "--to", "codex@impl", "-m", "x", "--fyi", *mode)
+                self.assertEqual(code, cli.EXIT_UNAVAILABLE)
+                with self.store() as store:
+                    task_id = store.list_tasks(include_finished=True)[-1].id
+                self.assertIn(f"提示：按任务 ID 查看：{CMD} status {task_id[:8]}\n", err)
+                self.assertEqual((err.count("勿重复执行"), err.count("重复执行"), err.count("提示：")), (1, 1, 1))
+                self.assertNotIn("提示：", out)
+                if mode:
+                    document = json.loads(out)
+                    self.assertEqual((document["id"], document["notes"]), (task_id, ["worker_not_running"]))
+                else:
+                    self.assertIn(f"告知 {task_id[:8]} 已排队", out)
+
+    def test_only_ack_and_plain_progress_say_they_do_not_wake_the_originator(self) -> None:
+        """§108.10 第 3 条：--ask 在代码里也归 PROGRESS，但它会叫醒发起方，不能带这句。"""
+        cases = ((("--ack",), True), (("--progress", "--note", "一半"), True), (("--ask", "--note", "A 还是 B？"), False),
+                 (("--result", "--note", "完成"), False))
+        self.caller = as_agent(LEAD)
+        task_id = self.send()
+        self.mark_sent(task_id)
+        self.caller = as_agent(IMPL)
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                code, out, err = self.run_cli("report", task_id, "--attempt", "1", *extra)
+                self.assertEqual(code, 0, err)
+                self.assertEqual("只记账，不会叫醒发起方" in out, expected)
+                self.assertNotIn("--result", out)
+
     def test_capacity_report_commits_with_explicit_text_json_and_status_warning(self) -> None:
         for json_mode in (False, True):
             self.caller = as_agent(LEAD)
@@ -809,6 +920,54 @@ class CliTests(unittest.TestCase):
                 if mode:
                     self.assertEqual(json.loads(out)["attempts"][0]["delivery"], ledger.value)
                 self.assertEqual(work.options.get(ORIGIN_WATCH_OPTION) is True, kept, err)
+
+    def test_send_json_exit_code_and_hint_follow_the_printed_document(self) -> None:
+        """`--json` 打印的是重读账本的文档：退出码、stderr 提示与文档必须说同一件事；文字模式打印的是快照，按快照。"""
+        from dataclasses import replace
+
+        from agentstatus_bridge.model import ORIGIN_WATCH_OPTION
+
+        self.caller = as_agent(LEAD)
+        exits = {Delivery.PENDING: cli.EXIT_OK, Delivery.QUEUED: cli.EXIT_OK, Delivery.FAILED: cli.EXIT_REJECTED,
+                 Delivery.UNKNOWN: cli.EXIT_UNKNOWN}
+        phrases = {cli.EXIT_OK: "", cli.EXIT_REJECTED: "首次投递确定没送到", cli.EXIT_UNKNOWN: "是否送达不明"}
+        pairs = [(snapshot, ledger) for snapshot in exits for ledger in exits]
+        for snapshot, ledger in pairs:
+            for json_mode in (True, False):
+                with self.subTest(snapshot=snapshot.value, ledger=ledger.value, json=json_mode):
+                    def settle(store: Any, task_id: str, _timeout: float) -> Any:
+                        [attempt] = [item for item in store.attempts(task_id) if item.role is not Role.NOTICE]
+                        if ledger is not Delivery.PENDING:
+                            store.begin_send(attempt.id, now=1.0, pid=1, start_ticks="1")
+                            store.finish_send(attempt.id, delivery=ledger, reason=None if ledger is Delivery.QUEUED else "fixture",
+                                              provider_ref=None, detail={}, now=1.0)
+                        return replace(attempt, delivery=snapshot)
+
+                    with self.store() as store:
+                        before = {task.id for task in store.list_tasks()}
+                    with patch.object(cli, "_wait_first_delivery", side_effect=settle), \
+                            patch.object(cli, "_worker_up", return_value=True):
+                        code, out, err = self.run_cli("send", "--to", "codex@impl", "-m", "x", *(["--json"] if json_mode else []))
+                    with self.store() as store:
+                        [created] = [task for task in store.list_tasks() if task.id not in before]
+                        [work] = [item for item in store.attempts(created.id) if item.role is not Role.NOTICE]
+                    printed = ledger if json_mode else snapshot
+                    if json_mode:
+                        self.assertEqual(json.loads(out)["attempts"][0]["delivery"], printed.value)
+                    self.assertEqual(code, exits[printed])
+                    self.assertEqual("提示：" in err, code != cli.EXIT_OK, err)
+                    self.assertIn(phrases[code], err)
+                    # 打印了「确定没送到」就算发起方已见，不再由 worker 重复告知
+                    self.assertEqual(work.options.get(ORIGIN_WATCH_OPTION) is True, printed is Delivery.FAILED)
+
+    def test_send_json_still_reports_a_missing_worker(self) -> None:
+        """文档里仍是 pending、worker 又确实起不来：退出码 6 不变。"""
+        self.caller = as_agent(LEAD)
+        with patch.object(cli, "_wait_first_delivery", return_value=None), patch.object(cli, "_worker_up", return_value=False), \
+                patch.object(cli, "_wait_worker_up", return_value=False):
+            code, out, err = self.run_cli("send", "--to", "codex@impl", "-m", "x", "--json")
+        self.assertEqual((code, json.loads(out)["attempts"][0]["delivery"]), (cli.EXIT_UNAVAILABLE, "pending"))
+        self.assertIn("不要重复执行", err)
 
     def test_send_from_terminal_creates_queued_task(self) -> None:
         task_id = self.send()

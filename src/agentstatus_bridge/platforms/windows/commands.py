@@ -22,7 +22,8 @@ WRITES = frozenset({'send', 'report', 'retry', 'pause', 'resume', 'cancel', 'acc
 # note 只需调用方归属（消息头 from=），目标由任务决定，不做整体发现（§95.5.2）
 LIGHT = frozenset({'report', 'accept', 'close', 'pause', 'cancel', 'resume', 'note'})
 # todo（§104.9 六）只读，身份口径与 tasks --mine 相同
-ALLOWED = WRITES | {'doctor', 'tasks', 'status', 'summary', 'peers', 'wait', 'worker', 'federation', 'todo'}
+# guide（§108）在进入本作用域之前就返回，列在这里只是保险
+ALLOWED = WRITES | {'doctor', 'tasks', 'status', 'summary', 'peers', 'wait', 'worker', 'federation', 'todo', 'guide'}
 
 
 @dataclass

@@ -206,6 +206,10 @@ class WindowsTests(unittest.TestCase):
                 with redirect_stdout(io.StringIO()),self.assertRaises(SystemExit) as cm:
                     cli.main([*command,'--help'])
                 self.assertEqual(cm.exception.code,0)
+            for command in (['guide'],['guide','windows'],['guide','--list']):  # §108.10：不进 Windows 命令作用域
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(cli.main(command),0)
+                self.assertIn('Windows',out.getvalue())
         self.assertEqual(self.k.calls,[])
         self.assertEqual(list(self.root.iterdir()),[])
         with (using_platform(self.p),patch.object(self.p.transport,'codex_cli_version',return_value=None) as version,

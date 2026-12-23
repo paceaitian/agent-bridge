@@ -210,6 +210,7 @@ class ActionLineTests(unittest.TestCase):
             f'- 还在做（长任务保活）：{base} --progress --note "进展"',
             f'- 需要发起方回答：{base} --ask --note "问题"',
             f'- 受阻或无法完成：{base} --blocked --note "原因"',
+            "不熟悉 ab：运行 `ab guide`",
         ])
         remote = envelope.render(TASK, attempt(Role.HANDOFF), sender="user", device="vm", command="ab",
                                  origin_device="vm")
@@ -217,7 +218,19 @@ class ActionLineTests(unittest.TestCase):
         review = envelope.render(TASK, attempt(Role.REVIEW), sender="user", device="vm", command="ab")
         self.assertNotIn("--ask", review)
         self.assertNotIn("--progress", review)
-        self.assertEqual(len(review.split("---\n", 1)[1].split("\n")), 4)
+        self.assertEqual(len(review.split("---\n", 1)[1].split("\n")), 5)
+
+    def test_guide_hint_ends_work_footers_only_and_is_not_a_report_command(self) -> None:
+        """§108.9 第 6 条：末行指到 guide，按本进程命令名写；不进 reportCommands，notice 类消息不加。"""
+        for role in (Role.HANDOFF, Role.REVIEW):
+            with self.subTest(role=role):
+                text = envelope.render(TASK, attempt(role), sender="user", device="vm", command="agent-bridge")
+                self.assertEqual(text.split("\n")[-1], "不熟悉 agent-bridge：运行 `agent-bridge guide`")
+                commands = envelope.report_commands(TASK_ID, attempt(role), command="agent-bridge")
+                self.assertTrue(commands)
+                self.assertFalse([item for item in commands if "guide" in item["command"]])
+        for options in ({NOTICE_KIND_OPTION: FYI_KIND}, {NOTICE_KIND_OPTION: FYI_KIND, REMIND_OPTION: True}):
+            self.assertNotIn("guide", envelope.render(TASK, attempt(**options), sender="user", device="vm", command="ab"))
 
 
 if __name__ == "__main__":

@@ -262,6 +262,8 @@ def report_footer(task_id: str, attempt: Attempt, *, command: str, route: str = 
                 f'- 受阻或无法完成：{base} --blocked --note "原因"',
             ]
         )
+    # 不以「- 」开头：那是汇报命令的格式，会被 report_commands 收走（DESIGN §108.9 第 6 条）
+    lines.append(f"不熟悉 {command}：运行 `{command} guide`")
     return lines
 
 

@@ -15,6 +15,7 @@ from .model import (
     AUTO_RETRY_OPTION,
     AUTO_RETRY_REASONS,
     HANDED_OVER,
+    INBOX_PROVIDERS,
     Attempt,
     Consumption,
     Delivery,
@@ -779,6 +780,16 @@ def shown_reason(view: TaskView, now: float | None = None) -> str:
     return view.reason
 
 
+def _receipt_guidance(task: Task, cmd: str, ref: str) -> str:
+    """等汇报时怎么拿到结果（§108.10 第 2 条）。只看任务本身：确定不推送时直说；其余只知道会尝试推送，
+    发起会话此刻收不收得到不知道，所以写成条件句，不承诺会叫醒。"""
+    look = f"用 {cmd} status {ref} 查看"
+    script = f"脚本可用 {cmd} wait {ref}"
+    if not task.notify_origin or task.origin is None or task.origin.provider not in INBOX_PROVIDERS:
+        return f"回执不会推送，{look}；{script}"
+    return f"发起会话收得到回执就结束本轮即可，收不到就{look}；{script}"
+
+
 def next_step(
     task: Task, attempts: list[Attempt], *, ref: str, command: str | None = None, reserved: int = 0,
     now: float | None = None,
@@ -852,7 +863,7 @@ def next_step(
             return NextStep("accept", f"{cmd} accept {ref} 验收；如需返工，{close_text}", f"{cmd} accept {ref}")
         return NextStep("accept", f"{cmd} accept {ref} 验收；需要返工用 {cmd} retry {ref}", f"{cmd} accept {ref}")
     if view.phase is Phase.RUNNING and view.current is not None:
-        if view.current.delivery is Delivery.WRITTEN:
-            return NextStep("wait", f"已写入对方会话，等待对方汇报；{cmd} wait {ref} 可以一直等到结果", f"{cmd} wait {ref}")
-        return NextStep("wait", f"等待对方汇报；{cmd} wait {ref} 可以一直等到结果", f"{cmd} wait {ref}")
+        written = "已写入对方会话，" if view.current.delivery is Delivery.WRITTEN else ""
+        # 与 guide 同一口径：agent 发完就结束本轮，不占着会话等；命令字段照旧给脚本与面板用
+        return NextStep("wait", f"{written}等待对方汇报；{_receipt_guidance(task, cmd, ref)}", f"{cmd} wait {ref}")
     return None

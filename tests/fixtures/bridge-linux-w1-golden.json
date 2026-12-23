@@ -29,7 +29,7 @@
       ],
       6,
       "{\n  \"acceptedAt\": null,\n  \"attempts\": [\n    {\n      \"bodyBytes\": 9,\n      \"consumption\": \"not_observed\",\n      \"createdAt\": 1000.0,\n      \"delivery\": \"pending\",\n      \"deliveryAt\": null,\n      \"deliveryDetail\": {},\n      \"deliveryDetailRedacted\": false,\n      \"deliveryReason\": null,\n      \"messageId\": \"00000000000000000000000000000004\",\n      \"providerRef\": null,\n      \"refs\": [],\n      \"result\": null,\n      \"role\": \"handoff\",\n      \"sender\": null,\n      \"senderClass\": \"bypass\",\n      \"seq\": 1,\n      \"target\": {\n        \"name\": \"codex@id:019a0000-aaaa-7aaa-8aaa-aaaaaaaaaaaa\",\n        \"nativeId\": \"019a0000-aaaa-7aaa-8aaa-aaaaaaaaaaaa\",\n        \"pane\": \"%1\",\n        \"provider\": \"codex\"\n      },\n      \"work\": \"awaiting_ack\",\n      \"workAt\": null\n    }\n  ],\n  \"closedAt\": null,\n  \"control\": \"active\",\n  \"createdAt\": 1000.0,\n  \"flow\": \"handoff\",\n  \"hint\": null,\n  \"id\": \"00000000000000000000000000000002\",\n  \"nativeWithdrawals\": {\n    \"operations\": [],\n    \"readable\": true,\n    \"reason\": null,\n    \"version\": 1\n  },\n  \"origin\": null,\n  \"phase\": \"queued\",\n  \"phaseLabel\": \"排队\",\n  \"reason\": \"waiting_for_target\",\n  \"reasonText\": \"已排队，还没发出\",\n  \"reviewer\": null,\n  \"targetSessionMissing\": false,\n  \"targetStoppedWithoutReport\": false,\n  \"targetTurnEndedAt\": null,\n  \"title\": \"synthetic\",\n  \"updatedAt\": 1000.0,\n  \"verdict\": null\n}\n",
-      ""
+      "提示：任务 00000000 已记入账本，不要重复执行；用 agent-bridge doctor 检查，用 agent-bridge status 00000000 查看进展\n"
     ],
     [
       [

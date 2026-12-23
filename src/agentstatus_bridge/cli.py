@@ -17,7 +17,7 @@ import sys
 import time
 from typing import TYPE_CHECKING, Any
 
-from . import __version__, adopt, claude_titles, envelope, latest_result, summary
+from . import __version__, adopt, claude_titles, envelope, guide, latest_result, summary
 from .platforms import process as procfs
 from .codex_metadata import command_scope
 from .native_names import (NO_NAMES, NameBook, SelectorError, full_id_token, parse_selector, remote_display, shown_name,
@@ -757,6 +757,48 @@ def _delivery_exit(delivery: Delivery) -> int:
     return EXIT_OK
 
 
+def _first_delivery_outcome(delivery: Delivery, *, started: bool) -> tuple[bool, int]:
+    """首投状态对应的（后台 worker 可用，退出码）；还没投出去而 worker 又起不来时是 EXIT_UNAVAILABLE。"""
+    worker_up = (delivery is not Delivery.PENDING or _worker_up(state_dir())
+                 or (started and _wait_worker_up(state_dir(), WORKER_START_SECONDS)))
+    return worker_up, _delivery_exit(delivery) if worker_up else EXIT_UNAVAILABLE
+
+
+def _receipts_pushed(caller: Caller, *, no_notify: bool) -> bool:
+    """普通任务的回执会不会作为新消息叫醒发起会话（§108.10 第 2 条）：没加 --no-notify、有实际的发起会话、它能收件。
+
+    不能只看 receipt_options/can_notify：Linux 上前者恒为空、后者恒为真，Grok 发起的任务会被误判成会推送。"""
+    return not no_notify and caller.endpoint is not None and _can_receive(caller.endpoint)
+
+
+def _print_after_send(code: int, task_id: str, *, pushed: bool) -> None:
+    """`send` 文字模式的收尾：怎么查进展；顺利发出时再写回执会不会自己送来（§108.9 第 3 条）。"""
+    look = f"{command_name()} status {short(task_id)}"
+    print(f"查看进展：{look}")
+    if code == EXIT_OK:
+        print("发完直接结束本轮：回执会作为新消息叫醒你，不要挂后台等待" if pushed
+              else f"回执不会推送，需要时用 {look} 查看")
+
+
+def _send_exit_hint(code: int, task_id: str, *, explained: bool = False) -> None:
+    """已建任务、但 `send` 以 3/6/7 退出时按任务 ID 给出下一步（§108.10 第 5 条）；写入前的拒绝没有 ID，不经这里。
+
+    一律走 stderr：`--json` 的 stdout 只有文档。explained 表示「已记账、勿重复执行」已经打印过，只补查看命令。"""
+    cmd, ref = command_name(), short(task_id)
+    if code == EXIT_UNAVAILABLE:
+        text = (f"按任务 ID 查看：{cmd} status {ref}" if explained else
+                f"任务 {ref} 已记入账本，不要重复执行；用 {cmd} doctor 检查，用 {cmd} status {ref} 查看进展")
+    elif code == EXIT_REJECTED:
+        text = (f"任务 {ref} 已记入账本，但首次投递确定没送到；不要重新 send，"
+                f"先用 {cmd} status {ref} 查看，再决定要不要 {cmd} retry {ref}")
+    elif code == EXIT_UNKNOWN:
+        text = (f"任务 {ref} 已记入账本，是否送达不明，不会自动重发；不要重新 send，"
+                f"用 {cmd} status {ref} 查看，确认对方没收到再 {cmd} retry {ref} --force")
+    else:
+        return
+    print(f"提示：{text}", file=sys.stderr)
+
+
 def _reject_blank_selectors(args: argparse.Namespace, names: tuple[str, ...]) -> None:
     """显式给出空串或只有空白的目标类参数与 `--to ""` 同一拒绝（§101.2）：报 target_explicit_required/2，不静默当作
     没给（例如 --review-by "" 降为 handoff、--device "" 变成本机任务、retry --to "" 变成不改派）；两平台同码同退出码，
@@ -893,20 +935,18 @@ def _local_send(args: argparse.Namespace, *, body: str | None = None, follows: s
         current = attempt
         if wait:
             current = _wait_first_delivery(store, task.id, SEND_WAIT_SECONDS) or attempt
-        worker_up = (
-            current.delivery is not Delivery.PENDING
-            or _worker_up(state_dir())
-            or (bool(started) and _wait_worker_up(state_dir(), WORKER_START_SECONDS))
-        )
+        worker_up, exit_code = _first_delivery_outcome(current.delivery, started=bool(started))
         hint = _hold_hint(target, origin_class)
         names = NameBook.of(endpoints)
         document: dict[str, object] | None = None
         printed = current.delivery
         if args.json:
-            # --json 的文档是此刻重读账本得到的：清不清章按文档里实际打印的状态，与文字模式一致（§103.8 修 5）
+            # --json 的文档是此刻重读账本得到的：清不清章、退出码与 stderr 提示都按文档里实际打印的状态（§103.8 修 5）
             document = _task_document(store, task, names=names)
             document["hint"] = hint
             printed = _printed_delivery(document, attempt.seq, printed)
+            if printed is not current.delivery:
+                _, exit_code = _first_delivery_outcome(printed, started=bool(started))
         if wait and printed not in DEFINITELY_UNDELIVERED:
             # 这次没打印确定未送达：清章，之后落定的失败由 worker 立即告知；清不掉只会退化成 30 分钟提醒
             try:
@@ -919,14 +959,13 @@ def _local_send(args: argparse.Namespace, *, body: str | None = None, follows: s
             cmd = command_name()
             print(f"任务 {short(task.id)} 已排定，交给 {names.text(target.ref)}：定时 {clock_text(defer_until)} 发出"
                   f"（到点由后台 worker 发送；不需要了可 {cmd} cancel {short(task.id)}）")
-            print(f"查看进展：{cmd} status {short(task.id)}；等待结果：{cmd} wait {short(task.id)}")
         else:
             print(f"任务 {short(task.id)} 已交给 {names.text(target.ref)}：{DELIVERY_LABELS[current.delivery]}")
             warning = _no_pane_warning([current])
             if warning is not None:
                 print(warning)
             if receipts.get('receiptMode') == 'poll_only':
-                print('回执方式：poll_only；用 status / wait 读取，不推送通知。')
+                print('回执方式：poll_only，不推送通知。')
             if current.delivery is Delivery.PENDING:
                 # 不再按忙闲扣留（§45.42）：还是 PENDING 只说明 worker 还没轮到它
                 if worker_up:
@@ -940,11 +979,10 @@ def _local_send(args: argparse.Namespace, *, body: str | None = None, follows: s
                 print("Codex 会在空闲时按顺序执行队列消息；已入队的消息无法由桥撤回")
             if hint:
                 print(f"提示：{hint}")
-            cmd = command_name()
-            print(f"查看进展：{cmd} status {short(task.id)}；等待结果：{cmd} wait {short(task.id)}")
-        if not worker_up:
-            return EXIT_UNAVAILABLE
-        return _delivery_exit(current.delivery)
+        if document is None:
+            _print_after_send(exit_code, task.id, pushed=_receipts_pushed(caller, no_notify=bool(args.no_notify)))
+        _send_exit_hint(exit_code, task.id)
+        return exit_code
 
 
 def _defer_until(args: argparse.Namespace, now: float) -> float | None:
@@ -994,7 +1032,9 @@ def _local_fyi(args: argparse.Namespace, *, body: str, refs: list[dict[str, Any]
     if document is not None:
         document["notes"] = ["worker_not_running"] if unavailable else []
         _print_json(document)
-    return EXIT_UNAVAILABLE if unavailable else EXIT_OK
+    exit_code = EXIT_UNAVAILABLE if unavailable else EXIT_OK
+    _send_exit_hint(exit_code, task.id, explained=True)
+    return exit_code
 
 
 def _session_selector(raw: str, endpoints: Callable[[], list[Endpoint]]) -> SessionMatch:
@@ -1236,6 +1276,12 @@ _REPORT_KINDS: tuple[tuple[str, ReportKind], ...] = (
 )
 # 提问回执在本机任务里总能叫醒发起方；跨设备时发起设备版本较旧会只记成进展（§104.9 五）
 ASK_OLD_AUTHORITY_HINT = "对方设备版本较旧时可能不会叫醒；急事改用 --blocked"
+BOOKKEEPING_HINT = "只记账，不会叫醒发起方"
+
+
+def _bookkeeping_only(args: argparse.Namespace, kind: ReportKind) -> bool:
+    """这次汇报是否只记账（§108.9 第 4 条）：--ack 与 --progress；--ask 也归在 PROGRESS，但它会叫醒发起方。"""
+    return kind in (ReportKind.ACK, ReportKind.PROGRESS) and not getattr(args, "ask", False)
 
 
 def cmd_report(args: argparse.Namespace) -> int:
@@ -1292,6 +1338,8 @@ def cmd_report(args: argparse.Namespace) -> int:
             return exit_code
         label = "提问（任务仍在进行）" if getattr(args, "ask", False) else EVENT_LABELS[kind.value]
         print(f"已记录：{label}（任务 {short(outcome.task.id)} #{outcome.attempt.seq}）")
+        if _bookkeeping_only(args, kind):
+            print(BOOKKEEPING_HINT)
         for followup in outcome.followups:
             label = "已排队发给复核方" if followup.role is Role.REVIEW else "已排队通知发起方"
             print(f"{label} {names.text(followup.target)}")
@@ -2970,7 +3018,7 @@ def _fed_send(args: argparse.Namespace, *, follows: str | None = None) -> int:
             origin_class=permission_class(caller), reviewer=reviewer, allow_shared=bool(args.allow_shared),
             no_notify=bool(args.no_notify), follows=follows, fyi=fyi,
             expect=getattr(args, "expect_seconds", None), after=getattr(args, "defer_seconds", None))
-        missing = _fed_relay_missing(rt)
+        exit_code = EXIT_UNAVAILABLE if _fed_relay_missing(rt) else EXIT_OK
         task_id = outcome.task.task_id
         if args.json:
             _print_json(fed.task_document(rt, outcome.task, now=int(time.time() * 1000)))
@@ -2984,11 +3032,11 @@ def _fed_send(args: argparse.Namespace, *, follows: str | None = None) -> int:
             if outcome.blobs or outcome.references:
                 print(f"附件：{outcome.blobs} 个随消息传输（{outcome.blob_bytes} B），"
                       f"{outcome.references} 个超出大小上限只作引用（对方没有这些文件）")
-            cmd = command_name()
-            print(f"查看进展：{cmd} status {short(task_id)}；等待结果：{cmd} wait {short(task_id)}")
+            _print_after_send(exit_code, task_id, pushed=_receipts_pushed(caller, no_notify=bool(args.no_notify)))
+        _send_exit_hint(exit_code, task_id, explained=True)
     finally:
         rt.close()
-    return EXIT_UNAVAILABLE if missing else EXIT_OK
+    return exit_code
 
 
 def _fed_send_when(rt: FedRuntime, attempt: FedAttempt) -> str:
@@ -3125,6 +3173,8 @@ def _fed_report(args: argparse.Namespace, kind: ReportKind, rt: FedRuntime, task
             label = "提问（任务仍在进行）" if getattr(args, "ask", False) else EVENT_LABELS[kind.value]
             print(f"已记录：{label}（跨设备任务 {short(task.task_id)} #{attempt.seq}，"
                   f"第 {result.report_no} 号报告）；{status}")
+            if result.decision == "accepted" and _bookkeeping_only(args, kind):
+                print(BOOKKEEPING_HINT)
             for warning in warnings:
                 print(f"提示：{warning}")
     finally:
@@ -3379,11 +3429,47 @@ def _report_error(args: argparse.Namespace, code: str, message: str | None = Non
         _print_json({"ok": False, "code": code, "reasonText": message})
 
 
+def cmd_guide(args: argparse.Namespace) -> int:
+    """`ab guide`（DESIGN §108.9 第 1 条）：只打印生成好的文本，不进平台作用域、账本、发现与 worker。"""
+    command = command_name()
+    if args.list:
+        text: str | None = guide.list_text(command)
+    elif args.topic is None:
+        try:
+            windows = get_platform().name == "windows"
+        except ValueError:  # 认不出的平台照样给速查卡
+            windows = False
+        text = guide.card_text(command, windows=windows)
+    else:
+        text = guide.topic_text(args.topic, command)
+    if text is None:
+        print(f"{command}: 没有「{args.topic}」这个主题；可用：{'、'.join(guide.topic_names())}", file=sys.stderr)
+        return EXIT_TARGET
+    sys.stdout.write(text)
+    return EXIT_OK
+
+
 def build_parser(*, include_alias: bool = False) -> argparse.ArgumentParser:
     prog = command_name()
-    parser = argparse.ArgumentParser(prog=prog, description="AgentStatus 协作桥：在本机 agent 会话之间交接任务")
+    parser = argparse.ArgumentParser(
+        prog=prog,
+        # 说明里有可照抄的命令，按写好的行显示，不让 argparse 重新折行
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(f"{prog}：装在本机、供 Claude/Codex 会话之间直接交接任务、请求复核、回传结果的协作工具\n\n"
+                     f"初次使用或不确定怎么做：{prog} guide（速查卡）、{prog} guide --list（主题列表）、{prog} guide <主题>\n"
+                     f"各子命令的参数：{prog} <子命令> --help\n"
+                     f"原会话换了 ID 或已退出，要接着管它的任务：{prog} tasks --orphaned、{prog} todo"),
+    )
     parser.add_argument("--version", action="version", version=f"{prog} {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
+
+    guide_parser = commands.add_parser(
+        "guide", help="使用说明：速查卡与分主题说明（初次使用先看这个）",
+        description="不带参数打印速查卡；给主题名打印那一段说明。只打印文字，不读写账本。")
+    pick = guide_parser.add_mutually_exclusive_group()
+    pick.add_argument("topic", nargs="?", metavar="主题", help=f"主题名，见 {prog} guide --list")
+    pick.add_argument("--list", action="store_true", help="列出全部主题")
+    guide_parser.set_defaults(handler=cmd_guide)
 
     peers = commands.add_parser("peers", help="列出可交接的会话")
     peers.add_argument("--device", help="查看另一台设备的缓存目录（跨设备）")
@@ -3400,7 +3486,7 @@ def build_parser(*, include_alias: bool = False) -> argparse.ArgumentParser:
     send.add_argument("--ref", action="append", default=[], help="附带引用文件（记录 sha256）")
     send.add_argument("--review-by", help="完成后自动交给该会话复核")
     send.add_argument("--device", help="目标所在的设备（登记名或完整设备 ID）；不给则是本机会话")
-    send.add_argument("--review-device", help="复核方所在设备（缺省本机；只能是本机或目标设备）")
+    send.add_argument("--review-device", help="复核方所在设备（缺省本机；发起、执行、复核合计最多两台设备）")
     send.add_argument("--allow-shared", action="store_true", help="允许投递到被多个进程加载的 thread")
     send.add_argument("--no-wait", action="store_true",
                       help=f"不等待首次投递结果（默认最多等 {SEND_WAIT_SECONDS:.0f} 秒看首投是否送达）")
@@ -3662,6 +3748,9 @@ def _main(argv: Sequence[str] | None = None) -> int:
         # 先于平台解析、Windows 命令作用域、发现与任何读写（§101.2）
         _report_error(args, invalid)
         return EXIT_REJECTED
+    if args.command == "guide":
+        # 帮助没有副作用：先于平台判定、Windows 命令作用域、摘要刷新与补拉 worker（§108.10 第 11 条）
+        return cmd_guide(args)
     origin_device = getattr(args, "origin_device", None)
     if isinstance(origin_device, str) and not origin_device.strip():
         # 显式空白的 --origin-device 与 --device "" 同一拒绝（§104.14 第 2 条、§101.2）：不当作「没指定」去本机或
